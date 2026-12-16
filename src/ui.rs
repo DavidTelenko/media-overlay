@@ -215,6 +215,61 @@ fn with_alpha(color: u32, alpha: u8) -> u32 {
     (color & 0xffff_ff00) | (alpha as u32)
 }
 
+fn snap_to_device_pixels(value: f32, scale: f32) -> f32 {
+    if scale > 0.0 {
+        (value * scale).round() / scale
+    } else {
+        value
+    }
+}
+
+fn snap_bounds_to_device_pixels(bounds: Bounds<gpui::Pixels>, scale: f32) -> Bounds<gpui::Pixels> {
+    let left = snap_to_device_pixels(f32::from(bounds.origin.x), scale);
+    let top = snap_to_device_pixels(f32::from(bounds.origin.y), scale);
+    let right = snap_to_device_pixels(f32::from(bounds.right()), scale);
+    let bottom = snap_to_device_pixels(f32::from(bounds.bottom()), scale);
+    Bounds::from_corners(point(px(left), px(top)), point(px(right), px(bottom)))
+}
+
+fn snap_border_width(width: f32, scale: f32) -> f32 {
+    if scale > 0.0 {
+        (width * scale).round().max(1.0) / scale
+    } else {
+        width.max(1.0)
+    }
+}
+
+// Paint a rounded background/border as a single device-pixel-snapped quad instead of GPUI's
+// 4-strip ContentMask border pass, which clips thin left/right borders on Wayland and blurs
+// under fractional scaling.
+fn rounded_quad_frame(
+    bg: u32,
+    border_color: u32,
+    border_width: f32,
+    radius: f32,
+) -> impl IntoElement {
+    let bg = rgba(bg);
+    let border = rgba(border_color);
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let scale = window.scale_factor();
+            let snapped = snap_bounds_to_device_pixels(bounds, scale);
+            let snapped_border = snap_border_width(border_width, scale);
+            window.paint_quad(quad(
+                snapped,
+                Corners::all(px(radius)),
+                bg,
+                Edges::all(px(snapped_border)),
+                border,
+                BorderStyle::Solid,
+            ));
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
 fn status_icon_path(status: PlaybackStatus) -> &'static str {
     match status {
         PlaybackStatus::Playing => assets::ICON_PLAY,
@@ -335,24 +390,25 @@ impl Render for MediaOverlayView {
                         .child(SharedString::from(item.icon_glyph.clone()))
                 };
 
+                let row_border_color = if is_focused {
+                    theme.border_focus
+                } else if is_saved {
+                    theme.border_active
+                } else {
+                    theme.border
+                };
+
                 let row = div()
                     .id(SharedString::from(format!("media-row-{idx}")))
+                    .relative()
                     .h(px(ROW_HEIGHT))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
                     .gap(px(12.0))
-                    .px(px(12.0))
-                    .py(px(10.0))
+                    .px(px(13.0))
+                    .py(px(11.0))
                     .rounded(px(11.0))
-                    .border_1()
-                    .border_color(if is_focused {
-                        rgba(theme.border_focus)
-                    } else if is_saved {
-                        rgba(theme.border_active)
-                    } else {
-                        rgba(theme.border)
-                    })
                     .bg(if is_focused {
                         rgba(theme.surface_hover)
                     } else if is_saved {
@@ -367,6 +423,7 @@ impl Render for MediaOverlayView {
                         cx.global_mut::<DaemonState>().popup = None;
                         window.remove_window();
                     }))
+                    .child(rounded_quad_frame(0x0000_0000, row_border_color, 1.0, 11.0))
                     .child(icon_box)
                     .child(
                         div()
@@ -479,26 +536,6 @@ impl Render for MediaOverlayView {
             kb.reload_config.display,
         );
 
-        let card_bg = rgba(theme.bg);
-        let card_border = rgba(theme.border);
-        // Paint the card background and border as a single rounded quad instead of relying on
-        // GPUI's 4-strip ContentMask border pass, which clips 1px left/right borders on Wayland.
-        let card_frame = canvas(
-            |_, _, _| {},
-            move |bounds, _, window, _| {
-                window.paint_quad(quad(
-                    bounds,
-                    Corners::all(px(CARD_RADIUS)),
-                    card_bg,
-                    Edges::all(px(CARD_BORDER)),
-                    card_border,
-                    BorderStyle::Solid,
-                ));
-            },
-        )
-        .absolute()
-        .inset_0();
-
         let card = div()
             .relative()
             .size_full()
@@ -506,7 +543,12 @@ impl Render for MediaOverlayView {
             .flex()
             .flex_col()
             .gap(px(CARD_GAP))
-            .child(card_frame)
+            .child(rounded_quad_frame(
+                theme.bg,
+                theme.border,
+                CARD_BORDER,
+                CARD_RADIUS,
+            ))
             .child(
                 div()
                     .h(px(HEADER_HEIGHT))
@@ -1292,5 +1334,35 @@ mod tests {
         assert_eq!(status_icon_path(PlaybackStatus::Paused), assets::ICON_PAUSE);
         assert_eq!(status_icon_path(PlaybackStatus::Stopped), assets::ICON_STOP);
         assert_eq!(status_icon_path(PlaybackStatus::Unknown), assets::ICON_STOP);
+    }
+
+    #[test]
+    fn device_pixel_snapping_aligns_bounds_and_border_across_scales() {
+        let raw = Bounds::new(point(px(10.0), px(10.0)), size(px(490.0), px(316.0)));
+        for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+            let snapped = snap_bounds_to_device_pixels(raw, scale);
+            for edge in [
+                f32::from(snapped.origin.x),
+                f32::from(snapped.origin.y),
+                f32::from(snapped.right()),
+                f32::from(snapped.bottom()),
+            ] {
+                let dp = edge * scale;
+                assert!(
+                    (dp - dp.round()).abs() < 1e-4,
+                    "edge {edge} at scale {scale} not aligned to device pixel ({dp})"
+                );
+            }
+
+            for border in [1.0_f32, CARD_BORDER] {
+                let snapped_w = snap_border_width(border, scale);
+                let dp_w = snapped_w * scale;
+                assert!(dp_w >= 1.0 - 1e-4);
+                assert!(
+                    (dp_w - dp_w.round()).abs() < 1e-4,
+                    "border {border} at scale {scale} not aligned to device pixel ({dp_w})"
+                );
+            }
+        }
     }
 }

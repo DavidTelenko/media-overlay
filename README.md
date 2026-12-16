@@ -45,11 +45,30 @@ Pick a media source once from the centered frameless popup — all subsequent pl
 
 ### Build, install, and enable autoload
 
+Via Cargo directly from GitHub:
+
+```sh
+cargo install --locked --git https://github.com/DavidTelenko/media-overlay
+media-overlay setup
+```
+
+Or from a local clone:
+
 ```sh
 ./install.sh
 ```
 
-`install.sh` builds the release binary, installs it to `~/.local/bin/media-overlay`, seeds `~/.config/media-overlay/config.toml` if absent, installs KWin window rules for frameless centered main-monitor placement, symlinks `media-overlay.service` into `~/.config/systemd/user/`, and enables + starts it on `graphical-session.target`.
+`media-overlay setup` installs `~/.config/systemd/user/media-overlay.service`, seeds `~/.config/media-overlay/config.toml` if absent, configures KDE KWin window rules for frameless centered main-monitor placement, and enables + starts the service on `graphical-session.target`.
+
+### Uninstall
+
+```sh
+media-overlay uninstall
+# or from a local clone:
+./uninstall.sh
+```
+
+Stops and disables `media-overlay.service`, removes the systemd unit, unregisters KDE global shortcuts, cleans up KWin rules and runtime sockets, and uninstalls the binary via `cargo uninstall media-overlay`.
 
 ## Configuration
 

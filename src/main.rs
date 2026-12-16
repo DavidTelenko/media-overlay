@@ -1,6 +1,7 @@
 mod bench;
 mod config;
 mod ipc;
+mod lifecycle;
 mod media;
 mod shortcuts;
 mod ui;
@@ -25,6 +26,8 @@ fn print_usage() {
            volume-up      Increase volume of the saved media source\n  \
            volume-down    Decrease volume of the saved media source\n  \
            reload         Reload config.toml live\n  \
+           setup          Install systemd user daemon, autoload, and KWin rules\n  \
+           uninstall      Completely remove daemon, shortcuts, KWin rules, and binary\n  \
            bench [N]      Run latency benchmarks (default N=30)"
     );
 }
@@ -40,6 +43,14 @@ fn main() -> Result<()> {
             }
             "daemon" => {
                 run_daemon()?;
+                return Ok(());
+            }
+            "setup" => {
+                lifecycle::run_setup()?;
+                return Ok(());
+            }
+            "uninstall" => {
+                lifecycle::run_uninstall()?;
                 return Ok(());
             }
             "bench" => {

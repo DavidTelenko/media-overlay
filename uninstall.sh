@@ -2,8 +2,9 @@
 set -euo pipefail
 
 if command -v media-overlay >/dev/null 2>&1; then
-  media-overlay uninstall
-  exit 0
+  if media-overlay uninstall 2>/dev/null; then
+    exit 0
+  fi
 fi
 
 echo "==> Stopping and disabling media-overlay.service..."

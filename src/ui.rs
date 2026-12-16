@@ -4,10 +4,10 @@ use async_channel::{Receiver, Sender};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     App, AppContext, Bounds, Context, FocusHandle, Focusable, Global, InteractiveElement,
-    IntoElement, KeyBinding, ObjectFit, ParentElement, Render, SharedString,
+    IntoElement, KeyBinding, ObjectFit, ParentElement, Render, ScrollHandle, SharedString,
     StatefulInteractiveElement, Styled, StyledImage, Window, WindowBackgroundAppearance,
     WindowBounds, WindowDecorations, WindowHandle, WindowKind, WindowOptions, actions, div, img,
-    px, rgba, size,
+    point, px, rgba, size,
 };
 
 use crate::config::{self, AppConfig, ResolvedKeybindings};
@@ -15,6 +15,13 @@ use crate::ipc::DaemonCommand;
 use crate::media::{self, MediaInput, PlaybackStatus, SavedSource};
 
 const OVERLAY_WIDTH: f32 = 490.0;
+const MAX_VISIBLE_ITEMS: usize = 3;
+const ROW_HEIGHT: f32 = 64.0;
+const ROW_GAP: f32 = 6.0;
+const HEADER_HEIGHT: f32 = 24.0;
+const FOOTER_HEIGHT: f32 = 24.0;
+// Root padding (14*2) + root border (1*2) + root flex gaps (10*2) + header + footer.
+const CHROME_HEIGHT: f32 = 28.0 + 2.0 + 20.0 + HEADER_HEIGHT + FOOTER_HEIGHT;
 // Guard against GPUI 0.2.2's WaylandWindow::drop race where destroying a window before
 // the compositor's initial wp_fractional_scale_v1 event arrives panics in blade-graphics.
 const POPUP_MIN_LIFETIME: Duration = Duration::from_millis(250);
@@ -150,6 +157,7 @@ fn cycle_source_index(
 
 pub struct MediaOverlayView {
     focus_handle: FocusHandle,
+    scroll_handle: ScrollHandle,
     cursor: usize,
 }
 
@@ -161,9 +169,31 @@ impl MediaOverlayView {
             .as_ref()
             .and_then(|s| state.items.iter().position(|i| s.matches(i)))
             .unwrap_or(0);
+        let scroll_handle = ScrollHandle::new();
+        let offset = scroll_offset_for_cursor(cursor, state.items.len(), 0.0);
+        if offset > 0.0 {
+            scroll_handle.set_offset(point(px(0.0), px(-offset)));
+        }
         Self {
             focus_handle: cx.focus_handle(),
+            scroll_handle,
             cursor,
+        }
+    }
+
+    fn ensure_cursor_visible(&mut self, item_count: usize) {
+        if item_count == 0 {
+            self.cursor = 0;
+            self.scroll_handle.set_offset(point(px(0.0), px(0.0)));
+            return;
+        }
+        if self.cursor >= item_count {
+            self.cursor = item_count - 1;
+        }
+        let current_top = (-f32::from(self.scroll_handle.offset().y)).max(0.0);
+        let target_top = scroll_offset_for_cursor(self.cursor, item_count, current_top);
+        if (target_top - current_top).abs() > f32::EPSILON {
+            self.scroll_handle.set_offset(point(px(0.0), px(-target_top)));
         }
     }
 }
@@ -196,13 +226,24 @@ impl Render for MediaOverlayView {
             .map(|s| format!("Target: {}", s.app_name));
         let toast = state.active_toast().map(ToOwned::to_owned);
 
-        let mut list = div().flex().flex_col().gap(px(6.0));
+        let mut list = div()
+            .id("media-list")
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll_handle)
+            .flex()
+            .flex_col()
+            .gap(px(ROW_GAP));
 
         if items.is_empty() {
             list = list.child(
                 div()
+                    .h(px(ROW_HEIGHT))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
                     .px(px(14.0))
-                    .py(px(20.0))
                     .rounded(px(10.0))
                     .bg(rgba(theme.surface))
                     .text_color(rgba(theme.text_muted))
@@ -281,6 +322,8 @@ impl Render for MediaOverlayView {
 
                 let row = div()
                     .id(SharedString::from(format!("media-row-{idx}")))
+                    .h(px(ROW_HEIGHT))
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .gap(px(12.0))
@@ -432,6 +475,7 @@ impl Render for MediaOverlayView {
                 let len = cx.global::<DaemonState>().items.len();
                 if len > 0 {
                     view.cursor = (view.cursor + 1) % len;
+                    view.ensure_cursor_visible(len);
                     cx.notify();
                 }
             }))
@@ -439,6 +483,7 @@ impl Render for MediaOverlayView {
                 let len = cx.global::<DaemonState>().items.len();
                 if len > 0 {
                     view.cursor = (view.cursor + len - 1) % len;
+                    view.ensure_cursor_visible(len);
                     cx.notify();
                 }
             }))
@@ -499,6 +544,8 @@ impl Render for MediaOverlayView {
             .gap(px(10.0))
             .child(
                 div()
+                    .h(px(HEADER_HEIGHT))
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_between()
@@ -562,6 +609,8 @@ impl Render for MediaOverlayView {
             .child(list)
             .child(
                 div()
+                    .h(px(FOOTER_HEIGHT))
+                    .flex_shrink_0()
                     .pt(px(6.0))
                     .border_t_1()
                     .border_color(rgba(theme.border))
@@ -576,9 +625,42 @@ impl Render for MediaOverlayView {
     }
 }
 
+fn list_height(item_count: usize) -> f32 {
+    let visible = item_count.clamp(1, MAX_VISIBLE_ITEMS);
+    visible as f32 * ROW_HEIGHT + visible.saturating_sub(1) as f32 * ROW_GAP
+}
+
 fn overlay_height(item_count: usize) -> f32 {
-    let rows = item_count.max(1) as f32;
-    (106.0 + rows * 68.0).clamp(174.0, 520.0)
+    CHROME_HEIGHT + list_height(item_count)
+}
+
+fn scroll_offset_for_cursor(cursor: usize, item_count: usize, current_scroll_top: f32) -> f32 {
+    if item_count <= MAX_VISIBLE_ITEMS {
+        return 0.0;
+    }
+    let clamped_cursor = cursor.min(item_count - 1);
+    let viewport_h = list_height(item_count);
+    let content_h = item_count as f32 * ROW_HEIGHT + (item_count - 1) as f32 * ROW_GAP;
+    let max_scroll = (content_h - viewport_h).max(0.0);
+
+    let pitch = ROW_HEIGHT + ROW_GAP;
+    let item_top = clamped_cursor as f32 * pitch;
+    let item_bottom = item_top + ROW_HEIGHT;
+
+    let mut scroll_top = current_scroll_top.clamp(0.0, max_scroll);
+    if item_top < scroll_top {
+        scroll_top = item_top;
+    } else if item_bottom > scroll_top + viewport_h {
+        scroll_top = item_bottom - viewport_h;
+    }
+    scroll_top.clamp(0.0, max_scroll)
+}
+
+fn sync_popup_window_size(window: &mut Window, item_count: usize) {
+    let target = size(px(OVERLAY_WIDTH), px(overlay_height(item_count)));
+    if window.viewport_size() != target {
+        window.resize(target);
+    }
 }
 
 fn open_popup_window(cx: &mut App) {
@@ -612,7 +694,7 @@ fn open_popup_window(cx: &mut App) {
         display_id: primary_display,
         window_background: WindowBackgroundAppearance::Transparent,
         window_decorations: Some(WindowDecorations::Client),
-        window_min_size: Some(win_size),
+        window_min_size: None,
         app_id: Some("media-overlay".into()),
         ..Default::default()
     };
@@ -654,10 +736,13 @@ fn spawn_live_progress_ticker(cx: &mut App) {
 
             let still_open = cx
                 .update(|cx| {
+                    let count = items.len();
                     cx.global_mut::<DaemonState>().apply_discovered(items);
                     if let Some(handle) = cx.global::<DaemonState>().popup {
                         handle
-                            .update(cx, |_view, _window, cx| {
+                            .update(cx, |view, window, cx| {
+                                sync_popup_window_size(window, count);
+                                view.ensure_cursor_visible(count);
                                 cx.notify();
                             })
                             .is_ok()
@@ -712,9 +797,12 @@ fn spawn_async_refresh(cx: &mut App) {
             .await;
 
         let _ = cx.update(|cx| {
+            let count = items.len();
             cx.global_mut::<DaemonState>().apply_discovered(items);
             if let Some(handle) = cx.global::<DaemonState>().popup {
-                let _ = handle.update(cx, |_view, _window, cx| {
+                let _ = handle.update(cx, |view, window, cx| {
+                    sync_popup_window_size(window, count);
+                    view.ensure_cursor_visible(count);
                     cx.notify();
                 });
             }
@@ -907,11 +995,14 @@ fn handle_cycle_source(forward: bool, cx: &mut App) {
         (idx, item)
     };
 
+    let count = cx.global::<DaemonState>().items.len();
     if let Some(handle) = cx.global::<DaemonState>().popup {
-        let _ = handle.update(cx, |view, _window, cx| {
+        let _ = handle.update(cx, |view, window, cx| {
+            sync_popup_window_size(window, count);
             if let Some(idx) = new_idx {
                 view.cursor = idx;
             }
+            view.ensure_cursor_visible(count);
             cx.notify();
         });
     } else if let Some(item) = selected_item {
@@ -1064,5 +1155,69 @@ mod tests {
         ));
         assert_eq!(cycle_source_index(&items, Some(&stale), true), Some(0));
         assert_eq!(cycle_source_index(&items, Some(&stale), false), Some(2));
+    }
+
+    #[test]
+    fn overlay_height_fits_up_to_three_items_and_caps_above_three() {
+        assert_eq!(list_height(0), ROW_HEIGHT);
+        assert_eq!(list_height(1), ROW_HEIGHT);
+        assert_eq!(list_height(2), 2.0 * ROW_HEIGHT + ROW_GAP);
+        assert_eq!(list_height(3), 3.0 * ROW_HEIGHT + 2.0 * ROW_GAP);
+        assert_eq!(list_height(4), list_height(3));
+        assert_eq!(list_height(10), list_height(3));
+
+        assert_eq!(overlay_height(0), CHROME_HEIGHT + list_height(1));
+        assert_eq!(overlay_height(1), CHROME_HEIGHT + ROW_HEIGHT);
+        assert_eq!(overlay_height(2), CHROME_HEIGHT + 2.0 * ROW_HEIGHT + ROW_GAP);
+        assert_eq!(
+            overlay_height(3),
+            CHROME_HEIGHT + 3.0 * ROW_HEIGHT + 2.0 * ROW_GAP
+        );
+        assert_eq!(overlay_height(4), overlay_height(3));
+        assert_eq!(overlay_height(8), overlay_height(3));
+    }
+
+    #[test]
+    fn scroll_offset_keeps_cursor_fully_visible_across_navigation_and_wrap() {
+        let pitch = ROW_HEIGHT + ROW_GAP;
+
+        // Three or fewer items never scroll.
+        for count in 0..=MAX_VISIBLE_ITEMS {
+            for cursor in 0..=count {
+                assert_eq!(scroll_offset_for_cursor(cursor, count, 0.0), 0.0);
+                assert_eq!(scroll_offset_for_cursor(cursor, count, 99.0), 0.0);
+            }
+        }
+
+        // Five items: stepping down 0 -> 1 -> 2 -> 3 -> 4 -> 0 (wrap).
+        let mut offset = 0.0;
+        offset = scroll_offset_for_cursor(0, 5, offset);
+        assert_eq!(offset, 0.0);
+        offset = scroll_offset_for_cursor(1, 5, offset);
+        assert_eq!(offset, 0.0);
+        offset = scroll_offset_for_cursor(2, 5, offset);
+        assert_eq!(offset, 0.0);
+        // Item 3 scrolls viewport down by one row pitch so items 1..=3 are fully visible.
+        offset = scroll_offset_for_cursor(3, 5, offset);
+        assert_eq!(offset, pitch);
+        // Item 4 scrolls viewport down by two row pitches so items 2..=4 are fully visible.
+        offset = scroll_offset_for_cursor(4, 5, offset);
+        assert_eq!(offset, 2.0 * pitch);
+        // Wrapping back to 0 returns to the top.
+        offset = scroll_offset_for_cursor(0, 5, offset);
+        assert_eq!(offset, 0.0);
+        // Wrapping up from 0 to 4 jumps to show the bottom 3 items.
+        offset = scroll_offset_for_cursor(4, 5, offset);
+        assert_eq!(offset, 2.0 * pitch);
+        // Stepping up while still inside viewport (4 -> 3 -> 2) does not jump unnecessarily.
+        offset = scroll_offset_for_cursor(3, 5, offset);
+        assert_eq!(offset, 2.0 * pitch);
+        offset = scroll_offset_for_cursor(2, 5, offset);
+        assert_eq!(offset, 2.0 * pitch);
+        // Stepping up past top of viewport (2 -> 1 -> 0) scrolls up one row at a time.
+        offset = scroll_offset_for_cursor(1, 5, offset);
+        assert_eq!(offset, pitch);
+        offset = scroll_offset_for_cursor(0, 5, offset);
+        assert_eq!(offset, 0.0);
     }
 }

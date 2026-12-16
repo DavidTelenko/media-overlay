@@ -270,7 +270,8 @@ fn fetch_mpris_entries() -> Vec<MprisEntry> {
         let volume = props
             .get("Volume")
             .and_then(|v| extract_f64(&Value::from(v.clone())))
-            .map(|v| (v * 100.0).round().clamp(0.0, 150.0) as u32);
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(mpris_volume_to_percent);
 
         let mut position_us = props
             .get("Position")
@@ -564,20 +565,21 @@ pub fn discover_media() -> Vec<MediaInput> {
             .find(|(idx, s)| !used_sinks[*idx] && sink_matches_mpris(s, mpris))
             .map(|(idx, _)| idx);
 
-        let (sink_id, volume, muted, sink_app_name, sink_icon_name) =
+        let (sink_id, sink_volume, muted, sink_app_name, sink_icon_name) =
             if let Some(idx) = matched_idx {
                 used_sinks[idx] = true;
                 let s = &sinks[idx];
                 (
                     Some(s.index),
-                    parse_volume_percent(&s.volume),
+                    Some(parse_volume_percent(&s.volume)),
                     s.mute,
                     s.properties.get("application.name").cloned(),
                     s.properties.get("application.icon_name").cloned(),
                 )
             } else {
-                (None, mpris.volume.unwrap_or(100), false, None, None)
+                (None, None, false, None, None)
             };
+        let volume = resolve_discovered_volume(mpris.volume, sink_volume);
 
         let raw_app = sink_app_name
             .as_deref()
@@ -763,14 +765,74 @@ pub fn seek_source(source: &SavedSource, offset_secs: i64) -> Result<()> {
     Ok(())
 }
 
-/// Adjust volume for the saved source. Uses sink-input when available, else native D-Bus MPRIS volume.
-pub fn adjust_volume_source(source: &mut SavedSource, delta_percent: i32) -> Result<u32> {
-    let target = (source.last_volume as i32 + delta_percent).clamp(0, 150) as u32;
-    source.last_volume = target;
+fn mpris_volume_to_percent(vol: f64) -> u32 {
+    (vol * 100.0).round().clamp(0.0, 150.0) as u32
+}
 
-    if let Some(sink_id) = source.sink_input_id {
-        if delta_percent > 0 && source.muted {
-            source.muted = false;
+fn resolve_discovered_volume(mpris_volume: Option<u32>, sink_volume: Option<u32>) -> u32 {
+    mpris_volume.or(sink_volume).unwrap_or(100)
+}
+
+fn apply_volume_delta(current: u32, delta_percent: i32, max_percent: u32) -> u32 {
+    (current as i32 + delta_percent).clamp(0, max_percent as i32) as u32
+}
+
+trait VolumeBackend {
+    fn get_mpris_volume(&self, bus_name: &str) -> Option<u32>;
+    fn set_mpris_volume(&self, bus_name: &str, percent: u32) -> Result<()>;
+    fn get_sink_volume(&self, sink_id: u32) -> Option<(u32, bool)>;
+    fn set_sink_volume(&self, sink_id: u32, percent: u32, unmute: bool) -> Result<()>;
+}
+
+struct LiveVolumeBackend;
+
+impl VolumeBackend for LiveVolumeBackend {
+    fn get_mpris_volume(&self, bus_name: &str) -> Option<u32> {
+        let conn = dbus_conn()?;
+        let reply = conn
+            .call_method(
+                Some(bus_name),
+                "/org/mpris/MediaPlayer2",
+                Some("org.freedesktop.DBus.Properties"),
+                "Get",
+                &("org.mpris.MediaPlayer2.Player", "Volume"),
+            )
+            .ok()?;
+        let val: OwnedValue = reply.body().deserialize().ok()?;
+        let vol = extract_f64(&Value::from(val))?;
+        if !vol.is_finite() || vol < 0.0 {
+            return None;
+        }
+        Some(mpris_volume_to_percent(vol))
+    }
+
+    fn set_mpris_volume(&self, bus_name: &str, percent: u32) -> Result<()> {
+        let conn = dbus_conn().context("D-Bus session connection unavailable")?;
+        let vol_f64 = (percent.min(100) as f64) / 100.0;
+        conn.call_method(
+            Some(bus_name),
+            "/org/mpris/MediaPlayer2",
+            Some("org.freedesktop.DBus.Properties"),
+            "Set",
+            &(
+                "org.mpris.MediaPlayer2.Player",
+                "Volume",
+                Value::F64(vol_f64),
+            ),
+        )
+        .context("failed to set MPRIS Volume property")?;
+        Ok(())
+    }
+
+    fn get_sink_volume(&self, sink_id: u32) -> Option<(u32, bool)> {
+        fetch_sink_inputs()
+            .into_iter()
+            .find(|s| s.index == sink_id)
+            .map(|s| (parse_volume_percent(&s.volume), s.mute))
+    }
+
+    fn set_sink_volume(&self, sink_id: u32, percent: u32, unmute: bool) -> Result<()> {
+        if unmute {
             let _ = Command::new("pactl")
                 .args(["set-sink-input-mute", &sink_id.to_string(), "0"])
                 .status();
@@ -779,30 +841,198 @@ pub fn adjust_volume_source(source: &mut SavedSource, delta_percent: i32) -> Res
             .args([
                 "set-sink-input-volume",
                 &sink_id.to_string(),
-                &format!("{target}%"),
+                &format!("{percent}%"),
             ])
             .status()
             .context("failed to run pactl set-sink-input-volume")?;
-        if status.success() {
+        if !status.success() {
+            anyhow::bail!("pactl set-sink-input-volume exited with status {status}");
+        }
+        Ok(())
+    }
+}
+
+fn adjust_volume_with_backend(
+    source: &mut SavedSource,
+    delta_percent: i32,
+    backend: &impl VolumeBackend,
+) -> Result<u32> {
+    if let Some(bus_name) = &source.mpris_bus
+        && let Some(live_vol) = backend.get_mpris_volume(bus_name)
+    {
+        let target = apply_volume_delta(live_vol, delta_percent, 100);
+        if backend.set_mpris_volume(bus_name, target).is_ok() {
+            source.last_volume = target;
             return Ok(target);
         }
     }
 
-    if let Some(bus_name) = &source.mpris_bus
-        && let Some(conn) = dbus_conn() {
-            let vol_f64 = (target.min(100) as f64) / 100.0;
-            let _ = conn.call_method(
-                Some(bus_name.as_str()),
-                "/org/mpris/MediaPlayer2",
-                Some("org.freedesktop.DBus.Properties"),
-                "Set",
-                &(
-                    "org.mpris.MediaPlayer2.Player",
-                    "Volume",
-                    Value::F64(vol_f64),
-                ),
-            );
+    if let Some(sink_id) = source.sink_input_id {
+        let (current, muted) = backend
+            .get_sink_volume(sink_id)
+            .unwrap_or((source.last_volume, source.muted));
+        let target = apply_volume_delta(current, delta_percent, 150);
+        let unmute = delta_percent > 0 && muted;
+        backend.set_sink_volume(sink_id, target, unmute)?;
+        source.last_volume = target;
+        source.muted = if unmute { false } else { muted };
+        return Ok(target);
+    }
+
+    anyhow::bail!("no controllable volume backend for {}", source.app_name)
+}
+
+/// Adjust volume for the saved source. Prefers native D-Bus MPRIS volume when supported,
+/// reading live volume before applying the delta, and falls back to pactl sink-input volume.
+pub fn adjust_volume_source(source: &mut SavedSource, delta_percent: i32) -> Result<u32> {
+    adjust_volume_with_backend(source, delta_percent, &LiveVolumeBackend)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    struct FakeVolumeBackend {
+        mpris_volume: RefCell<Option<u32>>,
+        mpris_set_fails: bool,
+        sink_volume: RefCell<Option<(u32, bool)>>,
+        sink_set_fails: bool,
+        calls: RefCell<Vec<String>>,
+    }
+
+    impl FakeVolumeBackend {
+        fn new(mpris: Option<u32>, sink: Option<(u32, bool)>) -> Self {
+            Self {
+                mpris_volume: RefCell::new(mpris),
+                mpris_set_fails: false,
+                sink_volume: RefCell::new(sink),
+                sink_set_fails: false,
+                calls: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl VolumeBackend for FakeVolumeBackend {
+        fn get_mpris_volume(&self, bus_name: &str) -> Option<u32> {
+            self.calls.borrow_mut().push(format!("mpris_get:{bus_name}"));
+            *self.mpris_volume.borrow()
         }
 
-    Ok(target)
+        fn set_mpris_volume(&self, bus_name: &str, percent: u32) -> Result<()> {
+            self.calls
+                .borrow_mut()
+                .push(format!("mpris_set:{bus_name}:{percent}"));
+            if self.mpris_set_fails {
+                anyhow::bail!("mpris set unsupported");
+            }
+            *self.mpris_volume.borrow_mut() = Some(percent);
+            Ok(())
+        }
+
+        fn get_sink_volume(&self, sink_id: u32) -> Option<(u32, bool)> {
+            self.calls.borrow_mut().push(format!("sink_get:{sink_id}"));
+            *self.sink_volume.borrow()
+        }
+
+        fn set_sink_volume(&self, sink_id: u32, percent: u32, unmute: bool) -> Result<()> {
+            self.calls
+                .borrow_mut()
+                .push(format!("sink_set:{sink_id}:{percent}:{unmute}"));
+            if self.sink_set_fails {
+                anyhow::bail!("sink set failed");
+            }
+            *self.sink_volume.borrow_mut() = Some((percent, false));
+            Ok(())
+        }
+    }
+
+    fn sample_source(mpris_bus: Option<&str>, sink_id: Option<u32>, last_volume: u32) -> SavedSource {
+        SavedSource {
+            id: "mpris:org.mpris.MediaPlayer2.spotify".into(),
+            app_key: "spotify".into(),
+            app_name: "Spotify".into(),
+            mpris_bus: mpris_bus.map(str::to_string),
+            sink_input_id: sink_id,
+            last_volume,
+            muted: false,
+        }
+    }
+
+    #[test]
+    fn prefers_native_mpris_and_reads_live_volume_before_delta() {
+        // Simulates user changing Spotify volume in-app to 35% while cached last_volume was 80%
+        // and PipeWire sink-input is still at 100%.
+        let mut source = sample_source(Some("org.mpris.MediaPlayer2.spotify"), Some(42), 80);
+        let backend = FakeVolumeBackend::new(Some(35), Some((100, false)));
+
+        let new_vol = adjust_volume_with_backend(&mut source, 5, &backend).unwrap();
+        assert_eq!(new_vol, 40);
+        assert_eq!(source.last_volume, 40);
+        assert_eq!(*backend.mpris_volume.borrow(), Some(40));
+        assert_eq!(*backend.sink_volume.borrow(), Some((100, false)));
+        assert_eq!(
+            *backend.calls.borrow(),
+            vec![
+                "mpris_get:org.mpris.MediaPlayer2.spotify",
+                "mpris_set:org.mpris.MediaPlayer2.spotify:40",
+            ]
+        );
+    }
+
+    #[test]
+    fn falls_back_to_sink_when_mpris_volume_is_absent() {
+        let mut source = sample_source(Some("org.mpris.MediaPlayer2.chromium.instance1"), Some(7), 90);
+        let backend = FakeVolumeBackend::new(None, Some((60, false)));
+
+        let new_vol = adjust_volume_with_backend(&mut source, 5, &backend).unwrap();
+        assert_eq!(new_vol, 65);
+        assert_eq!(source.last_volume, 65);
+        assert_eq!(*backend.sink_volume.borrow(), Some((65, false)));
+    }
+
+    #[test]
+    fn falls_back_to_sink_when_mpris_set_fails() {
+        let mut source = sample_source(Some("org.mpris.MediaPlayer2.firefox.instance1"), Some(9), 50);
+        let mut backend = FakeVolumeBackend::new(Some(100), Some((45, true)));
+        backend.mpris_set_fails = true;
+
+        let new_vol = adjust_volume_with_backend(&mut source, 5, &backend).unwrap();
+        assert_eq!(new_vol, 50);
+        assert_eq!(source.last_volume, 50);
+        assert!(!source.muted);
+        assert_eq!(
+            *backend.calls.borrow(),
+            vec![
+                "mpris_get:org.mpris.MediaPlayer2.firefox.instance1",
+                "mpris_set:org.mpris.MediaPlayer2.firefox.instance1:100",
+                "sink_get:9",
+                "sink_set:9:50:true",
+            ]
+        );
+    }
+
+    #[test]
+    fn clamps_mpris_at_100_and_sink_at_150() {
+        let mut mpris_source = sample_source(Some("org.mpris.MediaPlayer2.spotify"), Some(1), 98);
+        let mpris_backend = FakeVolumeBackend::new(Some(98), Some((100, false)));
+        assert_eq!(
+            adjust_volume_with_backend(&mut mpris_source, 5, &mpris_backend).unwrap(),
+            100
+        );
+
+        let mut sink_source = sample_source(None, Some(1), 148);
+        let sink_backend = FakeVolumeBackend::new(None, Some((148, false)));
+        assert_eq!(
+            adjust_volume_with_backend(&mut sink_source, 5, &sink_backend).unwrap(),
+            150
+        );
+    }
+
+    #[test]
+    fn discovered_volume_prefers_mpris_over_sink() {
+        assert_eq!(resolve_discovered_volume(Some(42), Some(100)), 42);
+        assert_eq!(resolve_discovered_volume(None, Some(65)), 65);
+        assert_eq!(resolve_discovered_volume(None, None), 100);
+    }
 }

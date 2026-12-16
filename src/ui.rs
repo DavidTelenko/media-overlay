@@ -15,7 +15,6 @@ use crate::ipc::DaemonCommand;
 use crate::media::{self, MediaInput, PlaybackStatus, SavedSource};
 
 const OVERLAY_WIDTH: f32 = 490.0;
-const SINK_CACHE_TTL: Duration = Duration::from_secs(3);
 // Guard against GPUI 0.2.2's WaylandWindow::drop race where destroying a window before
 // the compositor's initial wp_fractional_scale_v1 event arrives panics in blade-graphics.
 const POPUP_MIN_LIFETIME: Duration = Duration::from_millis(250);
@@ -805,23 +804,32 @@ fn handle_command(cmd: DaemonCommand, cx: &mut App) {
 }
 
 fn handle_volume(delta: i32, cx: &mut App) {
-    let needs_refresh = {
-        let st = cx.global::<DaemonState>();
-        st.saved_source.as_ref().is_none_or(|s| {
-            s.sink_input_id.is_none() || st.last_refresh.elapsed() >= SINK_CACHE_TTL
-        })
-    };
-    if needs_refresh {
+    if cx.global::<DaemonState>().saved_source.is_none() {
         let items = media::discover_media();
         cx.global_mut::<DaemonState>().apply_discovered(items);
     }
 
+    let first_attempt = {
+        let st = cx.global_mut::<DaemonState>();
+        st.saved_source
+            .as_mut()
+            .map(|source| media::adjust_volume_source(source, delta))
+    };
+
+    if matches!(first_attempt, Some(Err(_))) {
+        let items = media::discover_media();
+        let st = cx.global_mut::<DaemonState>();
+        st.apply_discovered(items);
+        if let Some(source) = st.saved_source.as_mut()
+            && let Err(err) = media::adjust_volume_source(source, delta)
+        {
+            eprintln!("[media-overlay] volume error: {err:#}");
+        }
+    }
+
     let updated = {
         let st = cx.global_mut::<DaemonState>();
-        if let Some(source) = st.saved_source.as_mut() {
-            if let Err(err) = media::adjust_volume_source(source, delta) {
-                eprintln!("[media-overlay] volume error: {err:#}");
-            }
+        if let Some(source) = st.saved_source.as_ref() {
             let vol = source.last_volume;
             let muted = source.muted;
             let snapshot = source.clone();

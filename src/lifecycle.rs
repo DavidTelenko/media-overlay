@@ -1,7 +1,8 @@
+use std::io::Write;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use zbus::blocking::Connection;
 
 const DEFAULT_CONFIG: &str = r#"# media-overlay configuration
@@ -11,7 +12,7 @@ volume_step = 5
 seek_step_secs = 5
 
 [keybindings]
-# Global shortcuts (override built-in KDE shortcuts)
+# Global shortcuts (managed per desktop environment: KDE KGlobalAccel / GNOME gsettings)
 toggle_overlay = "Alt+M"
 play_pause = "Alt+P"
 next = "Alt+N"
@@ -36,6 +37,84 @@ const GLOBAL_ACTIONS: &[&str] = &[
     "toggle-overlay",
 ];
 
+const KDE_ENV_SCRIPT: &str = include_str!("../scripts/env/kde.sh");
+const GNOME_ENV_SCRIPT: &str = include_str!("../scripts/env/gnome.sh");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DesktopEnv {
+    Kde,
+    Gnome,
+    Unknown,
+}
+
+impl DesktopEnv {
+    fn from_env_strings(
+        xdg_current: Option<&str>,
+        xdg_session: Option<&str>,
+        desktop_session: Option<&str>,
+    ) -> Option<Self> {
+        for raw in [xdg_current, xdg_session, desktop_session]
+            .into_iter()
+            .flatten()
+        {
+            let lower = raw.trim().to_ascii_lowercase();
+            if lower.is_empty() {
+                continue;
+            }
+            if lower.contains("kde") || lower.contains("plasma") {
+                return Some(Self::Kde);
+            }
+            if lower.contains("gnome") || lower.contains("ubuntu") || lower.contains("pop") {
+                return Some(Self::Gnome);
+            }
+        }
+        None
+    }
+
+    fn detect() -> Self {
+        let xdg_current = std::env::var("XDG_CURRENT_DESKTOP").ok();
+        let xdg_session = std::env::var("XDG_SESSION_DESKTOP").ok();
+        let desktop_session = std::env::var("DESKTOP_SESSION").ok();
+
+        if let Some(env) = Self::from_env_strings(
+            xdg_current.as_deref(),
+            xdg_session.as_deref(),
+            desktop_session.as_deref(),
+        ) {
+            return env;
+        }
+
+        if has_cmd("kwriteconfig6") {
+            return Self::Kde;
+        }
+        if Command::new("gsettings")
+            .args(["list-keys", "org.gnome.settings-daemon.plugins.media-keys"])
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            return Self::Gnome;
+        }
+
+        Self::Unknown
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Kde => "KDE Plasma",
+            Self::Gnome => "GNOME",
+            Self::Unknown => "Unknown",
+        }
+    }
+
+    fn env_script(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::Kde => Some(("kde.sh", KDE_ENV_SCRIPT)),
+            Self::Gnome => Some(("gnome.sh", GNOME_ENV_SCRIPT)),
+            Self::Unknown => None,
+        }
+    }
+}
+
 fn home_dir() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".to_string()))
 }
@@ -44,20 +123,21 @@ fn systemd_unit_path() -> PathBuf {
     home_dir().join(".config/systemd/user/media-overlay.service")
 }
 
-fn is_kde_session() -> bool {
-    match std::env::var("XDG_CURRENT_DESKTOP") {
-        Ok(desktop) if !desktop.trim().is_empty() => desktop.to_ascii_lowercase().contains("kde"),
-        _ => has_cmd("kwriteconfig6"),
-    }
-}
-
-fn systemd_unit_content(exe_str: &str) -> String {
+fn systemd_unit_content(exe_str: &str, env: DesktopEnv) -> String {
+    let (after_extra, wants_line) = match env {
+        DesktopEnv::Kde => (
+            " plasma-kglobalaccel.service",
+            "Wants=plasma-kglobalaccel.service\n",
+        ),
+        DesktopEnv::Gnome | DesktopEnv::Unknown => ("", ""),
+    };
     format!(
         "[Unit]\n\
          Description=GPUI Media Input Selector Overlay Daemon\n\
          Documentation=https://github.com/DavidTelenko/media-overlay\n\
          PartOf=graphical-session.target\n\
-         After=graphical-session.target pipewire-pulse.service\n\n\
+         After=graphical-session.target pipewire-pulse.service{after_extra}\n\
+         {wants_line}\n\
          [Service]\n\
          Type=simple\n\
          ExecStart={exe_str} daemon\n\
@@ -76,158 +156,29 @@ fn has_cmd(name: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-fn run_kwrite(group: &str, key: &str, val: &str) {
-    let _ = Command::new("kwriteconfig6")
-        .args([
-            "--file",
-            "kwinrulesrc",
-            "--group",
-            group,
-            "--key",
-            key,
-            val,
-        ])
-        .status();
+fn run_env_script(name: &str, script: &str, action: &str) -> Result<()> {
+    let mut child = Command::new("bash")
+        .args(["-s", "--", action])
+        .stdin(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("failed to spawn bash for {name} ({action})"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(script.as_bytes())
+            .with_context(|| format!("failed to pipe {name} into bash"))?;
+    }
+
+    let status = child
+        .wait()
+        .with_context(|| format!("failed to wait on {name} ({action})"))?;
+    if !status.success() {
+        bail!("environment script {name} ({action}) exited with {status}");
+    }
+    Ok(())
 }
 
-fn delete_kwrite_group(group: &str) {
-    let _ = Command::new("kwriteconfig6")
-        .args(["--file", "kwinrulesrc", "--group", group, "--delete"])
-        .status();
-}
-
-fn read_kwin_rules_list() -> Vec<String> {
-    let out = Command::new("kreadconfig6")
-        .args(["--file", "kwinrulesrc", "--group", "General", "--key", "rules"])
-        .output();
-    match out {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
-            .trim()
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
-fn write_kwin_rules_list(rules: &[String]) {
-    let joined = rules.join(",");
-    run_kwrite("General", "rules", &joined);
-    run_kwrite("General", "count", &rules.len().to_string());
-    if has_cmd("qdbus6") {
-        let _ = Command::new("qdbus6")
-            .args(["org.kde.KWin", "/KWin", "reconfigure"])
-            .status();
-    }
-}
-
-fn install_kwin_rules() {
-    if !is_kde_session() || !has_cmd("kwriteconfig6") {
-        return;
-    }
-
-    println!("==> Configuring KDE KWin Raycast-style overlay window rules...");
-    let popup = "media-overlay-popup";
-    for (k, v) in [
-        ("Description", "Media Overlay Popup"),
-        ("wmclass", "media-overlay"),
-        ("wmclassmatch", "1"),
-        ("types", "1"),
-        ("noborder", "true"),
-        ("noborderrule", "2"),
-        ("above", "true"),
-        ("aboverule", "2"),
-        ("placement", "4"),
-        ("placementrule", "2"),
-        ("screen", "0"),
-        ("screenrule", "2"),
-        ("fullscreen", "false"),
-        ("fullscreenrule", "2"),
-        ("maximizehoriz", "false"),
-        ("maximizehorizrule", "2"),
-        ("maximizevert", "false"),
-        ("maximizevertrule", "2"),
-        ("skiptaskbar", "true"),
-        ("skiptaskbarrule", "2"),
-        ("skippager", "true"),
-        ("skippagerrule", "2"),
-        ("skipswitcher", "true"),
-        ("skipswitcherrule", "2"),
-    ] {
-        run_kwrite(popup, k, v);
-    }
-
-    let keeper = "media-overlay-keeper";
-    for (k, v) in [
-        ("Description", "Media Overlay Pre-warmed Keeper"),
-        ("wmclass", "media-overlay-keeper"),
-        ("wmclassmatch", "1"),
-        ("types", "1"),
-        ("minimized", "true"),
-        ("minimizedrule", "2"),
-        ("noborder", "true"),
-        ("noborderrule", "2"),
-        ("acceptfocus", "false"),
-        ("acceptfocusrule", "2"),
-        ("opacityactive", "0"),
-        ("opacityactiverule", "2"),
-        ("opacityinactive", "0"),
-        ("opacityinactiverule", "2"),
-        ("skiptaskbar", "true"),
-        ("skiptaskbarrule", "2"),
-        ("skippager", "true"),
-        ("skippagerrule", "2"),
-        ("skipswitcher", "true"),
-        ("skipswitcherrule", "2"),
-    ] {
-        run_kwrite(keeper, k, v);
-    }
-
-    let mut rules = read_kwin_rules_list();
-    for id in [popup, keeper] {
-        if !rules.iter().any(|r| r == id) {
-            rules.push(id.to_string());
-        }
-    }
-    write_kwin_rules_list(&rules);
-}
-
-fn remove_kwin_rules() {
-    if !has_cmd("kwriteconfig6") {
-        return;
-    }
-
-    println!("==> Removing KDE KWin overlay window rules...");
-    let popup = "media-overlay-popup";
-    let keeper = "media-overlay-keeper";
-    delete_kwrite_group(popup);
-    delete_kwrite_group(keeper);
-
-    // Strip any leftover keys in those sections from ~/.config/kwinrulesrc cleanly.
-    let rc_path = home_dir().join(".config/kwinrulesrc");
-    if let Ok(content) = std::fs::read_to_string(&rc_path) {
-        let mut filtered = Vec::new();
-        let mut skipping = false;
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with('[') && trimmed.ends_with(']') {
-                skipping = trimmed == "[media-overlay-popup]" || trimmed == "[media-overlay-keeper]";
-            }
-            if !skipping {
-                filtered.push(line);
-            }
-        }
-        let _ = std::fs::write(&rc_path, filtered.join("\n") + "\n");
-    }
-
-    let mut rules = read_kwin_rules_list();
-    rules.retain(|r| r != popup && r != keeper);
-    write_kwin_rules_list(&rules);
-}
-
-fn unregister_kglobalaccel() {
+fn unregister_kglobalaccel_dbus() {
     if let Ok(conn) = Connection::session() {
         for action in GLOBAL_ACTIONS {
             let _ = conn.call_method(
@@ -247,6 +198,9 @@ pub fn run_setup() -> Result<()> {
     let exe = std::fs::canonicalize(&raw_exe).unwrap_or(raw_exe);
     let exe_str = exe.to_string_lossy();
 
+    let env = DesktopEnv::detect();
+    println!("==> Detected desktop environment: {}", env.label());
+
     // Seed default config if none exists (never overwrite existing config or dotfiles symlink).
     let cfg_path = crate::config::config_path();
     if !cfg_path.exists() {
@@ -262,7 +216,7 @@ pub fn run_setup() -> Result<()> {
     if let Some(parent) = unit_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let unit_content = systemd_unit_content(&exe_str);
+    let unit_content = systemd_unit_content(&exe_str, env);
     // Remove symlink if a previous symlink existed so we write a clean unit file.
     if unit_path.symlink_metadata().is_ok() {
         let _ = std::fs::remove_file(&unit_path);
@@ -271,11 +225,15 @@ pub fn run_setup() -> Result<()> {
         .with_context(|| format!("failed to write {}", unit_path.display()))?;
     println!("==> Installed systemd user unit at {}", unit_path.display());
 
-    // Remove any legacy DE-managed shortcuts so evdev is the sole global shortcut handler.
-    unregister_kglobalaccel();
-    crate::shortcuts::unregister_gnome_shortcuts();
-
-    install_kwin_rules();
+    // Run desktop-environment-specific setup procedure.
+    if let Some((name, script)) = env.env_script() {
+        run_env_script(name, script, "setup")?;
+    } else {
+        eprintln!(
+            "==> Warning: unrecognized desktop environment; skipping DE-specific setup. \
+             Bind keys in your compositor to `media-overlay toggle`, `media-overlay play-pause`, etc."
+        );
+    }
 
     println!("==> Enabling and starting media-overlay.service...");
     let _ = Command::new("systemctl")
@@ -307,11 +265,13 @@ pub fn run_uninstall() -> Result<()> {
         .args(["--user", "daemon-reload"])
         .status();
 
-    println!("==> Unregistering global shortcuts...");
-    unregister_kglobalaccel();
-    crate::shortcuts::unregister_gnome_shortcuts();
-
-    remove_kwin_rules();
+    println!("==> Cleaning up desktop environment integration...");
+    unregister_kglobalaccel_dbus();
+    for (name, script) in [("kde.sh", KDE_ENV_SCRIPT), ("gnome.sh", GNOME_ENV_SCRIPT)] {
+        if let Err(err) = run_env_script(name, script, "uninstall") {
+            eprintln!("==> Warning: {err:#}");
+        }
+    }
 
     let runtime_dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
     for file in [
@@ -350,10 +310,59 @@ mod tests {
     use super::*;
 
     #[test]
-    fn systemd_unit_is_desktop_environment_independent() {
-        let unit = systemd_unit_content("/usr/bin/media-overlay");
-        assert!(!unit.contains("plasma-kglobalaccel.service"));
-        assert!(unit.contains("ExecStart=/usr/bin/media-overlay daemon"));
-        assert!(unit.contains("After=graphical-session.target pipewire-pulse.service"));
+    fn detects_desktop_env_from_session_vars() {
+        assert_eq!(
+            DesktopEnv::from_env_strings(Some("KDE"), None, None),
+            Some(DesktopEnv::Kde)
+        );
+        assert_eq!(
+            DesktopEnv::from_env_strings(Some("ubuntu:GNOME"), None, None),
+            Some(DesktopEnv::Gnome)
+        );
+        assert_eq!(
+            DesktopEnv::from_env_strings(None, Some("plasma"), None),
+            Some(DesktopEnv::Kde)
+        );
+        assert_eq!(
+            DesktopEnv::from_env_strings(None, None, Some("gnome-wayland")),
+            Some(DesktopEnv::Gnome)
+        );
+        assert_eq!(
+            DesktopEnv::from_env_strings(Some("Hyprland"), None, None),
+            None
+        );
+    }
+
+    #[test]
+    fn systemd_unit_adds_kglobalaccel_only_on_kde() {
+        let kde_unit = systemd_unit_content("/usr/bin/media-overlay", DesktopEnv::Kde);
+        assert!(kde_unit.contains("Wants=plasma-kglobalaccel.service"));
+        assert!(kde_unit.contains(
+            "After=graphical-session.target pipewire-pulse.service plasma-kglobalaccel.service"
+        ));
+        assert!(kde_unit.contains("ExecStart=/usr/bin/media-overlay daemon"));
+
+        let gnome_unit = systemd_unit_content("/usr/bin/media-overlay", DesktopEnv::Gnome);
+        assert!(!gnome_unit.contains("plasma-kglobalaccel.service"));
+        assert!(gnome_unit.contains("ExecStart=/usr/bin/media-overlay daemon"));
+    }
+
+    #[test]
+    fn embedded_env_scripts_pass_bash_syntax_check() {
+        for (name, script) in [("kde.sh", KDE_ENV_SCRIPT), ("gnome.sh", GNOME_ENV_SCRIPT)] {
+            let mut child = Command::new("bash")
+                .args(["-n"])
+                .stdin(Stdio::piped())
+                .spawn()
+                .expect("spawn bash -n");
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(script.as_bytes())
+                .unwrap();
+            let status = child.wait().unwrap();
+            assert!(status.success(), "{name} failed bash -n syntax check");
+        }
     }
 }

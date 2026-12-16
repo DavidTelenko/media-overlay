@@ -9,7 +9,7 @@ Pick a media source once from the centered frameless popup — all subsequent pl
 - **Raycast-style frameless overlay**: Centered on the primary monitor, transparent rounded card, Gruvbox Dark theme by default, live playback progress bar + timestamps (`m:ss / m:ss`), and app icons / album art.
 - **Persistent target selection**: Selecting a source in the popup locks it in memory (matching across stream pauses/re-indexing). Subsequent hotkeys act directly on that source without reopening the overlay.
 - **Pre-warmed GPUI daemon**: Keeps Wayland/Vulkan/fontconfig resident so the popup opens in ~20 ms, with native `zbus` MPRIS2 D-Bus calls (~0.1 ms) and zero polling loops.
-- **Global shortcuts that win over built-ins**: Registers directly with KDE `org.kde.KGlobalAccel` over D-Bus and unbinds conflicting foreign/built-in shortcuts automatically.
+- **Native per-DE global shortcuts**: Automatically uses `org.kde.KGlobalAccel` on KDE Plasma and `gsettings` custom keybindings on GNOME — no extra group permissions, native shortcut swallowing, XKB layout support, and live reload.
 - **Configurable TOML config & live reload**: Customize themes, individual hex colors, volume/seek steps, and keybindings in `~/.config/media-overlay/config.toml` and reload live while the overlay is open (`Alt+R`).
 
 ## Default Keybindings
@@ -40,7 +40,7 @@ Pick a media source once from the centered frameless popup — all subsequent pl
 
 ### Requirements
 
-- Linux (Wayland; tested on KDE Plasma 6 with PipeWire / `pactl`)
+- Linux (Wayland; tested on KDE Plasma 6 and GNOME with PipeWire / `pactl`)
 - Rust toolchain (`cargo`)
 
 ### Build, install, and enable autoload
@@ -58,7 +58,7 @@ Or from a local clone:
 ./scripts/install.sh
 ```
 
-`media-overlay setup` dynamically generates `~/.config/systemd/user/media-overlay.service` pointing to the active binary path, seeds `~/.config/media-overlay/config.toml` if absent, configures KDE KWin window rules for frameless centered main-monitor placement, and enables + starts the service on `graphical-session.target`.
+`media-overlay setup` detects your desktop environment, runs its embedded environment setup procedure (`scripts/env/kde.sh` on KDE Plasma, `scripts/env/gnome.sh` on GNOME), dynamically generates `~/.config/systemd/user/media-overlay.service` pointing to the active binary path, seeds `~/.config/media-overlay/config.toml` if absent, and enables + starts the service on `graphical-session.target`.
 
 ### Local Development
 
@@ -78,7 +78,7 @@ media-overlay uninstall
 ./scripts/uninstall.sh
 ```
 
-Stops and disables `media-overlay.service`, removes the systemd unit, unregisters KDE global shortcuts, cleans up KWin rules and runtime sockets, and uninstalls the binary via `cargo uninstall media-overlay`.
+Stops and disables `media-overlay.service`, removes the systemd unit, runs desktop-environment cleanup scripts (KDE global shortcuts + KWin rules, GNOME custom keybindings), cleans up runtime sockets, and uninstalls the binary via `cargo uninstall media-overlay`.
 
 ## Configuration
 

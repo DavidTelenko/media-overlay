@@ -3,17 +3,17 @@ use std::path::PathBuf;
 use anyhow::{Result, bail};
 use serde::Deserialize;
 
-// Modifier bitmasks for DE-independent Linux evdev global shortcuts.
-pub const MOD_SHIFT: u8 = 1 << 0;
-pub const MOD_CTRL: u8 = 1 << 1;
-pub const MOD_ALT: u8 = 1 << 2;
-pub const MOD_META: u8 = 1 << 3;
+// Qt::Modifier bitmasks used by KDE KGlobalAccel.
+const QT_SHIFT: i32 = 0x0200_0000;
+const QT_CTRL: i32 = 0x0400_0000;
+const QT_ALT: i32 = 0x0800_0000;
+const QT_META: i32 = 0x1000_0000;
 
 #[derive(Debug, Clone)]
 pub struct ParsedKey {
-    pub evdev_code: u16,
-    pub evdev_mods: u8,
+    pub qt_key: i32,
     pub gpui_key: String,
+    pub gtk_accel: String,
     pub display: String,
 }
 
@@ -147,9 +147,10 @@ struct RawColors {
 
 pub fn config_path() -> PathBuf {
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
-        && !xdg.is_empty() {
-            return PathBuf::from(xdg).join("media-overlay/config.toml");
-        }
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg).join("media-overlay/config.toml");
+    }
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
     PathBuf::from(home).join(".config/media-overlay/config.toml")
 }
@@ -170,7 +171,13 @@ pub fn load_config() -> AppConfig {
         Err(_) => RawConfig::default(),
     };
 
-    let mut theme = match raw.theme.as_deref().unwrap_or("gruvbox").to_lowercase().as_str() {
+    let mut theme = match raw
+        .theme
+        .as_deref()
+        .unwrap_or("gruvbox")
+        .to_lowercase()
+        .as_str()
+    {
         "midnight" => ThemePalette::midnight(),
         _ => ThemePalette::gruvbox(),
     };
@@ -189,7 +196,10 @@ pub fn load_config() -> AppConfig {
     apply_hex(&raw.colors.paused, &mut theme.paused);
     apply_hex(&raw.colors.progress_bg, &mut theme.progress_bg);
     apply_hex(&raw.colors.progress_fill, &mut theme.progress_fill);
-    apply_hex(&raw.colors.progress_fill_active, &mut theme.progress_fill_active);
+    apply_hex(
+        &raw.colors.progress_fill_active,
+        &mut theme.progress_fill_active,
+    );
 
     let keybindings = ResolvedKeybindings {
         toggle_overlay: parse_or_default(raw.keybindings.toggle_overlay.as_deref(), "Alt+M"),
@@ -216,15 +226,18 @@ pub fn load_config() -> AppConfig {
 
 fn apply_hex(opt: &Option<String>, target: &mut u32) {
     if let Some(s) = opt
-        && let Some(val) = parse_hex_rgba(s) {
-            *target = val;
-        }
+        && let Some(val) = parse_hex_rgba(s)
+    {
+        *target = val;
+    }
 }
 
 fn parse_hex_rgba(s: &str) -> Option<u32> {
     let hex = s.trim().trim_start_matches('#');
     match hex.len() {
-        6 => u32::from_str_radix(hex, 16).ok().map(|rgb| (rgb << 8) | 0xff),
+        6 => u32::from_str_radix(hex, 16)
+            .ok()
+            .map(|rgb| (rgb << 8) | 0xff),
         8 => u32::from_str_radix(hex, 16).ok(),
         _ => None,
     }
@@ -235,7 +248,9 @@ fn parse_or_default(spec: Option<&str>, default: &str) -> ParsedKey {
         match parse_keybinding(s) {
             Ok(parsed) => return parsed,
             Err(err) => {
-                eprintln!("[media-overlay] invalid keybinding '{s}': {err}; falling back to {default}");
+                eprintln!(
+                    "[media-overlay] invalid keybinding '{s}': {err}; falling back to {default}"
+                );
             }
         }
     }
@@ -243,10 +258,11 @@ fn parse_or_default(spec: Option<&str>, default: &str) -> ParsedKey {
 }
 
 pub fn parse_keybinding(spec: &str) -> Result<ParsedKey> {
-    let mut evdev_mods: u8 = 0;
+    let mut qt_mods: i32 = 0;
     let mut gpui_parts: Vec<String> = Vec::new();
+    let mut gtk_mods = String::new();
     let mut display_parts: Vec<String> = Vec::new();
-    let mut main_key: Option<(u16, String, String)> = None;
+    let mut main_key: Option<(i32, String, String, String)> = None;
 
     for raw_part in spec.split('+') {
         let part = raw_part.trim();
@@ -255,33 +271,37 @@ pub fn parse_keybinding(spec: &str) -> Result<ParsedKey> {
         }
         match part.to_lowercase().as_str() {
             "alt" => {
-                evdev_mods |= MOD_ALT;
+                qt_mods |= QT_ALT;
                 gpui_parts.push("alt".into());
+                gtk_mods.push_str("<Alt>");
                 display_parts.push("Alt".into());
             }
             "shift" => {
-                evdev_mods |= MOD_SHIFT;
+                qt_mods |= QT_SHIFT;
                 gpui_parts.push("shift".into());
+                gtk_mods.push_str("<Shift>");
                 display_parts.push("Shift".into());
             }
             "ctrl" | "control" => {
-                evdev_mods |= MOD_CTRL;
+                qt_mods |= QT_CTRL;
                 gpui_parts.push("ctrl".into());
+                gtk_mods.push_str("<Control>");
                 display_parts.push("Ctrl".into());
             }
             "meta" | "super" | "win" | "cmd" => {
-                evdev_mods |= MOD_META;
+                qt_mods |= QT_META;
                 gpui_parts.push("super".into());
+                gtk_mods.push_str("<Super>");
                 display_parts.push("Super".into());
             }
             key => {
-                let (evdev_code, gpui_name, disp_name) = parse_key_token(key)?;
-                main_key = Some((evdev_code, gpui_name, disp_name));
+                let (qt_code, gpui_name, gtk_name, disp_name) = parse_key_token(key)?;
+                main_key = Some((qt_code, gpui_name, gtk_name, disp_name));
             }
         }
     }
 
-    let Some((evdev_code, gpui_name, disp_name)) = main_key else {
+    let Some((qt_code, gpui_name, gtk_name, disp_name)) = main_key else {
         bail!("missing main key in '{spec}'");
     };
 
@@ -289,94 +309,56 @@ pub fn parse_keybinding(spec: &str) -> Result<ParsedKey> {
     display_parts.push(disp_name);
 
     Ok(ParsedKey {
-        evdev_code,
-        evdev_mods,
+        qt_key: qt_mods | qt_code,
         gpui_key: gpui_parts.join("-"),
+        gtk_accel: format!("{gtk_mods}{gtk_name}"),
         display: display_parts.join("+"),
     })
 }
 
-fn parse_key_token(token: &str) -> Result<(u16, String, String)> {
+fn parse_key_token(token: &str) -> Result<(i32, String, String, String)> {
     if token.len() == 1 {
         let ch = token.chars().next().unwrap();
         if ch.is_ascii_alphabetic() {
-            let lower = ch.to_ascii_lowercase();
             let upper = ch.to_ascii_uppercase();
-            let code = match lower {
-                'q' => 16,
-                'w' => 17,
-                'e' => 18,
-                'r' => 19,
-                't' => 20,
-                'y' => 21,
-                'u' => 22,
-                'i' => 23,
-                'o' => 24,
-                'p' => 25,
-                'a' => 30,
-                's' => 31,
-                'd' => 32,
-                'f' => 33,
-                'g' => 34,
-                'h' => 35,
-                'j' => 36,
-                'k' => 37,
-                'l' => 38,
-                'z' => 44,
-                'x' => 45,
-                'c' => 46,
-                'v' => 47,
-                'b' => 48,
-                'n' => 49,
-                'm' => 50,
-                _ => unreachable!(),
-            };
-            return Ok((code, lower.to_string(), upper.to_string()));
+            let lower = ch.to_ascii_lowercase();
+            return Ok((
+                upper as i32,
+                lower.to_string(),
+                lower.to_string(),
+                upper.to_string(),
+            ));
         }
         if ch.is_ascii_digit() {
-            let code = match ch {
-                '1' => 2,
-                '2' => 3,
-                '3' => 4,
-                '4' => 5,
-                '5' => 6,
-                '6' => 7,
-                '7' => 8,
-                '8' => 9,
-                '9' => 10,
-                '0' => 11,
-                _ => unreachable!(),
-            };
             let s = ch.to_string();
-            return Ok((code, s.clone(), s));
+            return Ok((ch as i32, s.clone(), s.clone(), s));
         }
     }
 
     match token {
-        "space" => Ok((57, "space".into(), "Space".into())),
-        "tab" => Ok((15, "tab".into(), "Tab".into())),
-        "return" | "enter" => Ok((28, "enter".into(), "Enter".into())),
-        "escape" | "esc" => Ok((1, "escape".into(), "Esc".into())),
-        "up" => Ok((103, "up".into(), "Up".into())),
-        "down" => Ok((108, "down".into(), "Down".into())),
-        "left" => Ok((105, "left".into(), "Left".into())),
-        "right" => Ok((106, "right".into(), "Right".into())),
-        "comma" | "," => Ok((51, ",".into(), ",".into())),
-        "period" | "." => Ok((52, ".".into(), ".".into())),
-        "slash" | "/" => Ok((53, "/".into(), "/".into())),
-        "minus" | "-" => Ok((12, "-".into(), "-".into())),
-        "equal" | "=" => Ok((13, "=".into(), "=".into())),
+        "space" => Ok((0x20, "space".into(), "space".into(), "Space".into())),
+        "tab" => Ok((0x0100_0001, "tab".into(), "Tab".into(), "Tab".into())),
+        "return" | "enter" => Ok((0x0100_0004, "enter".into(), "Return".into(), "Enter".into())),
+        "escape" | "esc" => Ok((0x0100_0000, "escape".into(), "Escape".into(), "Esc".into())),
+        "up" => Ok((0x0100_0013, "up".into(), "Up".into(), "Up".into())),
+        "down" => Ok((0x0100_0015, "down".into(), "Down".into(), "Down".into())),
+        "left" => Ok((0x0100_0012, "left".into(), "Left".into(), "Left".into())),
+        "right" => Ok((0x0100_0014, "right".into(), "Right".into(), "Right".into())),
+        "comma" | "," => Ok((0x2C, ",".into(), "comma".into(), ",".into())),
+        "period" | "." => Ok((0x2E, ".".into(), "period".into(), ".".into())),
+        "slash" | "/" => Ok((0x2F, "/".into(), "slash".into(), "/".into())),
+        "minus" | "-" => Ok((0x2D, "-".into(), "minus".into(), "-".into())),
+        "equal" | "=" => Ok((0x3D, "=".into(), "equal".into(), "=".into())),
         f if f.starts_with('f') => {
-            if let Ok(num) = f[1..].parse::<u16>() {
-                let code = match num {
-                    1..=10 => Some(58 + num),
-                    11 => Some(87),
-                    12 => Some(88),
-                    _ => None,
-                };
-                if let Some(code) = code {
-                    return Ok((code, format!("f{num}"), format!("F{num}")));
-                }
+            if let Ok(num) = f[1..].parse::<i32>()
+                && (1..=12).contains(&num)
+            {
+                return Ok((
+                    0x0100_002f + num,
+                    format!("f{num}"),
+                    format!("F{num}"),
+                    format!("F{num}"),
+                ));
             }
             bail!("unsupported key '{token}'")
         }
@@ -389,23 +371,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_default_keybindings_for_evdev_and_gpui() {
+    fn parses_default_keybindings_for_qt_gpui_and_gtk() {
         let cases = [
-            ("Alt+M", 50, MOD_ALT, "alt-m", "Alt+M"),
-            ("Alt+P", 25, MOD_ALT, "alt-p", "Alt+P"),
-            ("Alt+Shift+N", 49, MOD_ALT | MOD_SHIFT, "alt-shift-n", "Alt+Shift+N"),
-            ("Alt+.", 52, MOD_ALT, "alt-.", "Alt+."),
-            ("Alt+,", 51, MOD_ALT, "alt-,", "Alt+,"),
-            ("Alt+V", 47, MOD_ALT, "alt-v", "Alt+V"),
-            ("Ctrl+Super+F5", 63, MOD_CTRL | MOD_META, "ctrl-super-f5", "Ctrl+Super+F5"),
-            ("F12", 88, 0, "f12", "F12"),
+            ("Alt+M", QT_ALT | ('M' as i32), "alt-m", "<Alt>m", "Alt+M"),
+            (
+                "Alt+Shift+N",
+                QT_ALT | QT_SHIFT | ('N' as i32),
+                "alt-shift-n",
+                "<Alt><Shift>n",
+                "Alt+Shift+N",
+            ),
+            ("Alt+.", QT_ALT | 0x2E, "alt-.", "<Alt>period", "Alt+."),
+            ("Alt+,", QT_ALT | 0x2C, "alt-,", "<Alt>comma", "Alt+,"),
+            (
+                "Ctrl+Super+F5",
+                QT_CTRL | QT_META | 0x0100_0034,
+                "ctrl-super-f5",
+                "<Control><Super>F5",
+                "Ctrl+Super+F5",
+            ),
         ];
 
-        for (spec, code, mods, gpui, disp) in cases {
+        for (spec, qt, gpui, gtk, disp) in cases {
             let parsed = parse_keybinding(spec).expect("valid keybinding");
-            assert_eq!(parsed.evdev_code, code, "evdev_code for {spec}");
-            assert_eq!(parsed.evdev_mods, mods, "evdev_mods for {spec}");
+            assert_eq!(parsed.qt_key, qt, "qt_key for {spec}");
             assert_eq!(parsed.gpui_key, gpui, "gpui for {spec}");
+            assert_eq!(parsed.gtk_accel, gtk, "gtk for {spec}");
             assert_eq!(parsed.display, disp, "display for {spec}");
         }
     }

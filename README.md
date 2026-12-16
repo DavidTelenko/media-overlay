@@ -55,7 +55,7 @@ media-overlay setup
 Or from a local clone:
 
 ```sh
-./install.sh
+./scripts/install.sh
 ```
 
 `media-overlay setup` dynamically generates `~/.config/systemd/user/media-overlay.service` pointing to the active binary path, seeds `~/.config/media-overlay/config.toml` if absent, configures KDE KWin window rules for frameless centered main-monitor placement, and enables + starts the service on `graphical-session.target`.
@@ -65,17 +65,17 @@ Or from a local clone:
 For fast local iteration without pushing to GitHub:
 
 ```sh
-./dev.sh
+./scripts/dev.sh
 ```
 
-This installs the local working tree using Cargo's `fast-dev` profile (`opt-level = 1`, incremental, no LTO) and re-runs `media-overlay setup` to ensure the systemd unit references the current binary and restarts the live daemon immediately. Run `./install.sh` for a full optimized release build.
+This installs the local working tree using Cargo's `fast-dev` profile (`opt-level = 1`, incremental, no LTO) and re-runs `media-overlay setup` to ensure the systemd unit references the current binary and restarts the live daemon immediately. Run `./scripts/install.sh` for a full optimized release build.
 
 ### Uninstall
 
 ```sh
 media-overlay uninstall
 # or from a local clone:
-./uninstall.sh
+./scripts/uninstall.sh
 ```
 
 Stops and disables `media-overlay.service`, removes the systemd unit, unregisters KDE global shortcuts, cleans up KWin rules and runtime sockets, and uninstalls the binary via `cargo uninstall media-overlay`.

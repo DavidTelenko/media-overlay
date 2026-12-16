@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Context, Result};
@@ -908,38 +907,80 @@ fn format_source_notification(item: &MediaInput) -> (String, String, String) {
     (summary, body, icon)
 }
 
-/// Show a transient, self-replacing desktop notification for the newly selected media source.
+trait NotificationBackend {
+    fn close(&self, id: u32);
+    fn notify(&self, summary: &str, body: &str, icon: &str) -> Option<u32>;
+}
+
+struct LiveNotificationBackend<'a>(&'a Connection);
+
+impl NotificationBackend for LiveNotificationBackend<'_> {
+    fn close(&self, id: u32) {
+        let _ = self.0.call_method(
+            Some("org.freedesktop.Notifications"),
+            "/org/freedesktop/Notifications",
+            Some("org.freedesktop.Notifications"),
+            "CloseNotification",
+            &(id,),
+        );
+    }
+
+    fn notify(&self, summary: &str, body: &str, icon: &str) -> Option<u32> {
+        let mut hints: HashMap<&str, Value<'_>> = HashMap::new();
+        hints.insert("transient", Value::Bool(true));
+        hints.insert("urgency", Value::U8(0));
+
+        let reply = self
+            .0
+            .call_method(
+                Some("org.freedesktop.Notifications"),
+                "/org/freedesktop/Notifications",
+                Some("org.freedesktop.Notifications"),
+                "Notify",
+                &(
+                    "Media Overlay",
+                    0_u32,
+                    icon,
+                    summary,
+                    body,
+                    Vec::<&str>::new(),
+                    hints,
+                    1500_i32,
+                ),
+            )
+            .ok()?;
+        reply.body().deserialize::<u32>().ok()
+    }
+}
+
+fn send_source_notification_with_backend(
+    item: &MediaInput,
+    last_id: &mut u32,
+    backend: &dyn NotificationBackend,
+) {
+    if *last_id != 0 {
+        backend.close(*last_id);
+        *last_id = 0;
+    }
+    let (summary, body, icon) = format_source_notification(item);
+    if let Some(id) = backend.notify(&summary, &body, &icon) {
+        *last_id = id;
+    }
+}
+
+/// Show a transient desktop notification for the newly selected media source.
+/// Closes the prior notification and sends a fresh one (replaces_id = 0) so KDE Plasma
+/// always displays it with a fresh timeout instead of dropping expired replaces_id values.
 pub fn notify_source_selected(item: &MediaInput) {
-    static LAST_ID: AtomicU32 = AtomicU32::new(0);
+    static LAST_ID: OnceLock<Mutex<u32>> = OnceLock::new();
 
     let Some(conn) = dbus_conn() else {
         return;
     };
-    let (summary, body, icon) = format_source_notification(item);
-    let replaces_id = LAST_ID.load(Ordering::Relaxed);
-    let mut hints: HashMap<&str, Value<'_>> = HashMap::new();
-    hints.insert("transient", Value::Bool(true));
-    hints.insert("urgency", Value::U8(0));
-
-    if let Ok(reply) = conn.call_method(
-        Some("org.freedesktop.Notifications"),
-        "/org/freedesktop/Notifications",
-        Some("org.freedesktop.Notifications"),
-        "Notify",
-        &(
-            "Media Overlay",
-            replaces_id,
-            icon.as_str(),
-            summary.as_str(),
-            body.as_str(),
-            Vec::<&str>::new(),
-            hints,
-            1500_i32,
-        ),
-    ) && let Ok(id) = reply.body().deserialize::<u32>()
-    {
-        LAST_ID.store(id, Ordering::Relaxed);
-    }
+    let Ok(mut last_id) = LAST_ID.get_or_init(|| Mutex::new(0)).lock() else {
+        return;
+    };
+    send_source_notification_with_backend(item, &mut last_id, &LiveNotificationBackend(conn));
 }
 
 #[cfg(test)]
@@ -1138,6 +1179,67 @@ mod tests {
         assert_eq!(
             format_source_notification(&same_title),
             ("Spotify".into(), "Paused".into(), "audio-x-generic".into())
+        );
+    }
+
+    #[test]
+    fn source_notification_closes_previous_and_sends_fresh_notify() {
+        struct FakeNotifyBackend {
+            next_id: RefCell<u32>,
+            calls: RefCell<Vec<String>>,
+        }
+        impl NotificationBackend for FakeNotifyBackend {
+            fn close(&self, id: u32) {
+                self.calls.borrow_mut().push(format!("close:{id}"));
+            }
+            fn notify(&self, summary: &str, body: &str, _icon: &str) -> Option<u32> {
+                let mut id = self.next_id.borrow_mut();
+                *id += 1;
+                self.calls
+                    .borrow_mut()
+                    .push(format!("notify:{summary}:{body}->{}", *id));
+                Some(*id)
+            }
+        }
+
+        let backend = FakeNotifyBackend {
+            next_id: RefCell::new(10),
+            calls: RefCell::new(Vec::new()),
+        };
+        let item = MediaInput {
+            id: "mpris:spotify".into(),
+            app_key: "spotify".into(),
+            app_name: "Spotify".into(),
+            title: "Time".into(),
+            artist: String::new(),
+            status: PlaybackStatus::Playing,
+            volume: 100,
+            muted: false,
+            sink_input_id: None,
+            mpris_bus: None,
+            position_us: None,
+            length_us: None,
+            icon_path: None,
+            icon_glyph: "♫".into(),
+        };
+
+        let mut last_id = 0;
+        send_source_notification_with_backend(&item, &mut last_id, &backend);
+        assert_eq!(last_id, 11);
+        send_source_notification_with_backend(&item, &mut last_id, &backend);
+        assert_eq!(last_id, 12);
+        send_source_notification_with_backend(&item, &mut last_id, &backend);
+        assert_eq!(last_id, 13);
+
+        assert_eq!(
+            *backend.calls.borrow(),
+            vec![
+                "notify:Spotify:Time->11",
+                "close:11",
+                "notify:Spotify:Time->12",
+                "close:12",
+                "notify:Spotify:Time->13",
+            ]
         );
     }
 }

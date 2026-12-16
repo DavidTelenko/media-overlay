@@ -1,9 +1,11 @@
-use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::Read;
+use std::collections::HashSet;
+use std::ffi::c_ulong;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::Duration;
 
@@ -13,11 +15,22 @@ use futures_lite::StreamExt;
 use crate::config::{MOD_ALT, MOD_CTRL, MOD_META, MOD_SHIFT, ResolvedKeybindings};
 use crate::ipc::DaemonCommand;
 
+const EV_SYN: u16 = 0;
 const EV_KEY: u16 = 1;
+const EV_REL: usize = 2;
+const EV_ABS: usize = 3;
+const SYN_REPORT: u16 = 0;
 
 const KEY_A: usize = 30;
 const KEY_M: usize = 50;
 const KEY_LEFTALT: usize = 56;
+const KEY_UNKNOWN: u16 = 240;
+const KEY_MAX: u16 = 0x2ff;
+const KEY_BITMAP_BYTES: usize = ((KEY_MAX as usize) + 1).div_ceil(8);
+
+const BUS_VIRTUAL: u16 = 0x06;
+const UINPUT_MAX_NAME_SIZE: usize = 80;
+const VIRTUAL_KEYBOARD_NAME: &str = "media-overlay-virtual-keyboard";
 
 const KEY_LEFTCTRL: u16 = 29;
 const KEY_LEFTSHIFT: u16 = 42;
@@ -32,6 +45,52 @@ const KEY_RIGHTMETA: u16 = 126;
 const INPUT_EVENT_SIZE: usize = 2 * std::mem::size_of::<isize>() + 8;
 
 const HOTPLUG_SCAN_INTERVAL: Duration = Duration::from_secs(5);
+const GRAB_KEY_RELEASE_WAIT_STEP: Duration = Duration::from_millis(20);
+const GRAB_KEY_RELEASE_MAX_POLLS: usize = 50;
+const UINPUT_SETTLE_DELAY: Duration = Duration::from_millis(100);
+
+const fn ioc(dir: u32, ty: u8, nr: u8, size: usize) -> c_ulong {
+    (((dir as u64) << 30) | ((size as u64) << 16) | ((ty as u64) << 8) | (nr as u64)) as c_ulong
+}
+
+const fn io(ty: u8, nr: u8) -> c_ulong {
+    ioc(0, ty, nr, 0)
+}
+
+const fn iow<T>(ty: u8, nr: u8) -> c_ulong {
+    ioc(1, ty, nr, std::mem::size_of::<T>())
+}
+
+const fn ior_len(ty: u8, nr: u8, len: usize) -> c_ulong {
+    ioc(2, ty, nr, len)
+}
+
+#[repr(C)]
+struct InputId {
+    bustype: u16,
+    vendor: u16,
+    product: u16,
+    version: u16,
+}
+
+#[repr(C)]
+struct UinputSetup {
+    id: InputId,
+    name: [u8; UINPUT_MAX_NAME_SIZE],
+    ff_effects_max: u32,
+}
+
+const EVIOCGRAB: c_ulong = iow::<i32>(b'E', 0x90);
+const EVIOCGKEY_ALL: c_ulong = ior_len(b'E', 0x18, KEY_BITMAP_BYTES);
+const UI_DEV_CREATE: c_ulong = io(b'U', 1);
+const UI_DEV_DESTROY: c_ulong = io(b'U', 2);
+const UI_DEV_SETUP: c_ulong = iow::<UinputSetup>(b'U', 3);
+const UI_SET_EVBIT: c_ulong = iow::<i32>(b'U', 100);
+const UI_SET_KEYBIT: c_ulong = iow::<i32>(b'U', 101);
+
+unsafe extern "C" {
+    fn ioctl(fd: i32, request: c_ulong, ...) -> i32;
+}
 
 const GNOME_MEDIA_KEYS_SCHEMA: &str = "org.gnome.settings-daemon.plugins.media-keys";
 const GNOME_CUSTOM_KEYBINDING_SCHEMA: &str =
@@ -174,11 +233,201 @@ impl ModState {
     }
 }
 
-#[derive(Debug)]
-struct KeyEvent {
-    device: String,
-    code: u16,
-    value: i32,
+#[derive(Debug, Default)]
+struct DeviceInterceptor {
+    mods: ModState,
+    swallowed_keys: HashSet<u16>,
+    mod_tap_cancelled: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct InterceptResult {
+    command: Option<ShortcutKind>,
+    forward_key: bool,
+    cancel_mod_tap: bool,
+}
+
+impl DeviceInterceptor {
+    fn process_key(&mut self, specs: &[ShortcutSpec], code: u16, value: i32) -> InterceptResult {
+        if self.mods.update(code, value) {
+            if self.mods.bits() & (MOD_ALT | MOD_META) == 0 {
+                self.mod_tap_cancelled = false;
+            }
+            return InterceptResult {
+                command: None,
+                forward_key: value == 0 || value == 1,
+                cancel_mod_tap: false,
+            };
+        }
+
+        match value {
+            1 => {
+                let current_mods = self.mods.bits();
+                if let Some(spec) = specs
+                    .iter()
+                    .find(|s| s.code == code && s.mods == current_mods)
+                {
+                    self.swallowed_keys.insert(code);
+                    let cancel_mod_tap =
+                        (current_mods & (MOD_ALT | MOD_META) != 0) && !self.mod_tap_cancelled;
+                    if cancel_mod_tap {
+                        self.mod_tap_cancelled = true;
+                    }
+                    InterceptResult {
+                        command: Some(spec.kind),
+                        forward_key: false,
+                        cancel_mod_tap,
+                    }
+                } else {
+                    InterceptResult {
+                        command: None,
+                        forward_key: true,
+                        cancel_mod_tap: false,
+                    }
+                }
+            }
+            2 => {
+                if self.swallowed_keys.contains(&code) {
+                    let current_mods = self.mods.bits();
+                    let command = specs
+                        .iter()
+                        .find(|s| s.code == code && s.mods == current_mods && s.allow_repeat)
+                        .map(|s| s.kind);
+                    InterceptResult {
+                        command,
+                        forward_key: false,
+                        cancel_mod_tap: false,
+                    }
+                } else {
+                    InterceptResult {
+                        command: None,
+                        forward_key: false,
+                        cancel_mod_tap: false,
+                    }
+                }
+            }
+            0 => {
+                if self.swallowed_keys.remove(&code) {
+                    InterceptResult {
+                        command: None,
+                        forward_key: false,
+                        cancel_mod_tap: false,
+                    }
+                } else {
+                    InterceptResult {
+                        command: None,
+                        forward_key: true,
+                        cancel_mod_tap: false,
+                    }
+                }
+            }
+            _ => InterceptResult {
+                command: None,
+                forward_key: false,
+                cancel_mod_tap: false,
+            },
+        }
+    }
+}
+
+struct UinputKeyboard {
+    file: File,
+}
+
+impl UinputKeyboard {
+    fn create() -> std::io::Result<Self> {
+        let file = OpenOptions::new().write(true).open("/dev/uinput")?;
+        let fd = file.as_raw_fd();
+
+        // SAFETY: Valid Linux uinput ioctl calls on an open /dev/uinput fd.
+        unsafe {
+            if ioctl(fd, UI_SET_EVBIT, EV_SYN as i32) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if ioctl(fd, UI_SET_EVBIT, EV_KEY as i32) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // Register all keyboard keycodes (skipping 0x100..=0x15f BTN_* pointer/gamepad codes
+            // so libinput classifies this virtual device strictly as a keyboard).
+            for code in 1..=KEY_MAX {
+                if (0x100..=0x15f).contains(&code) {
+                    continue;
+                }
+                if ioctl(fd, UI_SET_KEYBIT, code as i32) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+
+            let mut setup = UinputSetup {
+                id: InputId {
+                    bustype: BUS_VIRTUAL,
+                    vendor: 0x1234,
+                    product: 0x5678,
+                    version: 1,
+                },
+                name: [0u8; UINPUT_MAX_NAME_SIZE],
+                ff_effects_max: 0,
+            };
+            let name_bytes = VIRTUAL_KEYBOARD_NAME.as_bytes();
+            let len = name_bytes.len().min(UINPUT_MAX_NAME_SIZE - 1);
+            setup.name[..len].copy_from_slice(&name_bytes[..len]);
+
+            if ioctl(fd, UI_DEV_SETUP, &setup as *const UinputSetup) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if ioctl(fd, UI_DEV_CREATE) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+
+        thread::sleep(UINPUT_SETTLE_DELAY);
+        Ok(Self { file })
+    }
+
+    fn emit_key(&mut self, code: u16, value: i32) {
+        let key_ev = encode_input_event(EV_KEY, code, value);
+        let syn_ev = encode_input_event(EV_SYN, SYN_REPORT, 0);
+        let _ = self.file.write_all(&key_ev);
+        let _ = self.file.write_all(&syn_ev);
+    }
+
+    fn emit_inert_tap(&mut self) {
+        self.emit_key(KEY_UNKNOWN, 1);
+        self.emit_key(KEY_UNKNOWN, 0);
+    }
+}
+
+impl Drop for UinputKeyboard {
+    fn drop(&mut self) {
+        // SAFETY: Valid UI_DEV_DESTROY ioctl on our uinput fd before closing it.
+        unsafe {
+            let _ = ioctl(self.file.as_raw_fd(), UI_DEV_DESTROY);
+        }
+    }
+}
+
+fn wait_until_keys_released(file: &File) {
+    let fd = file.as_raw_fd();
+    let mut bitmap = [0u8; KEY_BITMAP_BYTES];
+    for _ in 0..GRAB_KEY_RELEASE_MAX_POLLS {
+        // SAFETY: EVIOCGKEY reads up to KEY_BITMAP_BYTES bytes into `bitmap`.
+        let rc = unsafe { ioctl(fd, EVIOCGKEY_ALL, bitmap.as_mut_ptr()) };
+        if rc < 0 || bitmap.iter().all(|&b| b == 0) {
+            return;
+        }
+        thread::sleep(GRAB_KEY_RELEASE_WAIT_STEP);
+    }
+}
+
+fn grab_device(file: &File) -> std::io::Result<()> {
+    wait_until_keys_released(file);
+    // SAFETY: EVIOCGRAB takes an integer flag (1 = grab).
+    let rc = unsafe { ioctl(file.as_raw_fd(), EVIOCGRAB, 1i32) };
+    if rc < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
 }
 
 fn has_sysfs_cap_bit(caps_line: &str, bit: usize) -> bool {
@@ -200,6 +449,15 @@ fn is_keyboard_caps(ev_caps: &str, key_caps: &str) -> bool {
         && has_sysfs_cap_bit(key_caps, KEY_LEFTALT)
 }
 
+fn encode_input_event(type_: u16, code: u16, value: i32) -> [u8; INPUT_EVENT_SIZE] {
+    let mut buf = [0u8; INPUT_EVENT_SIZE];
+    let off = 2 * std::mem::size_of::<isize>();
+    buf[off..off + 2].copy_from_slice(&type_.to_ne_bytes());
+    buf[off + 2..off + 4].copy_from_slice(&code.to_ne_bytes());
+    buf[off + 4..off + 8].copy_from_slice(&value.to_ne_bytes());
+    buf
+}
+
 fn decode_input_event(buf: &[u8; INPUT_EVENT_SIZE]) -> (u16, u16, i32) {
     let off = 2 * std::mem::size_of::<isize>();
     let type_ = u16::from_ne_bytes([buf[off], buf[off + 1]]);
@@ -208,7 +466,13 @@ fn decode_input_event(buf: &[u8; INPUT_EVENT_SIZE]) -> (u16, u16, i32) {
     (type_, code, value)
 }
 
-fn discover_keyboard_devices() -> Vec<(String, String)> {
+struct DiscoveredKeyboard {
+    dev_path: String,
+    friendly: String,
+    is_combo_pointer: bool,
+}
+
+fn discover_keyboard_devices() -> Vec<DiscoveredKeyboard> {
     let Ok(entries) = fs::read_dir("/sys/class/input") else {
         return Vec::new();
     };
@@ -228,81 +492,128 @@ fn discover_keyboard_devices() -> Vec<(String, String)> {
         if !is_keyboard_caps(&ev_caps, &key_caps) {
             continue;
         }
+        let friendly = fs::read_to_string(dev_dir.join("name"))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|_| name.clone());
+        if friendly == VIRTUAL_KEYBOARD_NAME {
+            continue;
+        }
+        let is_combo_pointer =
+            has_sysfs_cap_bit(&ev_caps, EV_REL) || has_sysfs_cap_bit(&ev_caps, EV_ABS);
         let dev_path = format!("/dev/input/{name}");
         if Path::new(&dev_path).exists() {
-            let friendly = fs::read_to_string(dev_dir.join("name"))
-                .map(|s| s.trim().to_string())
-                .unwrap_or_else(|_| name.clone());
-            found.push((dev_path, friendly));
+            found.push(DiscoveredKeyboard {
+                dev_path,
+                friendly,
+                is_combo_pointer,
+            });
         }
     }
-    found.sort_by(|a, b| a.0.cmp(&b.0));
+    found.sort_by(|a, b| a.dev_path.cmp(&b.dev_path));
     found
-}
-
-fn match_shortcut(
-    specs: &[ShortcutSpec],
-    mods: &mut ModState,
-    code: u16,
-    value: i32,
-) -> Option<ShortcutKind> {
-    if mods.update(code, value) {
-        return None;
-    }
-    if value != 1 && value != 2 {
-        return None;
-    }
-    let current_mods = mods.bits();
-    specs
-        .iter()
-        .find(|s| s.code == code && s.mods == current_mods && (value == 1 || s.allow_repeat))
-        .map(|s| s.kind)
 }
 
 fn attach_new_keyboards(
     watched: &Arc<Mutex<HashSet<String>>>,
-    key_tx: &Sender<KeyEvent>,
+    specs: &Arc<RwLock<Vec<ShortcutSpec>>>,
+    cmd_tx: &Sender<DaemonCommand>,
+    uinput: &Option<Arc<Mutex<UinputKeyboard>>>,
     log_empty_hint: bool,
 ) {
     let keyboards = discover_keyboard_devices();
     let mut permission_denied = false;
     let mut newly_attached = 0usize;
 
-    for (dev_path, friendly) in keyboards {
+    for kb in keyboards {
         {
             let guard = watched.lock().unwrap();
-            if guard.contains(&dev_path) {
+            if guard.contains(&kb.dev_path) {
                 continue;
             }
         }
-        match File::open(&dev_path) {
+        match File::open(&kb.dev_path) {
             Ok(mut file) => {
+                let grabbed_uinput = if let Some(uinput_dev) = uinput
+                    && !kb.is_combo_pointer
+                {
+                    match grab_device(&file) {
+                        Ok(()) => Some(Arc::clone(uinput_dev)),
+                        Err(err) if err.raw_os_error() == Some(16 /* EBUSY */) => {
+                            // Another exclusive grabber (e.g. keyd) already owns this device;
+                            // its output virtual keyboard will be grabbed instead.
+                            watched.lock().unwrap().insert(kb.dev_path.clone());
+                            eprintln!(
+                                "[media-overlay] skipping {} ({}): already exclusively grabbed",
+                                kb.dev_path, kb.friendly
+                            );
+                            continue;
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "[media-overlay] EVIOCGRAB failed on {} ({}): {err}; falling back to passive mode",
+                                kb.dev_path, kb.friendly
+                            );
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+
                 {
                     let mut guard = watched.lock().unwrap();
-                    if !guard.insert(dev_path.clone()) {
+                    if !guard.insert(kb.dev_path.clone()) {
                         continue;
                     }
                 }
                 newly_attached += 1;
-                eprintln!("[media-overlay] watching evdev keyboard {dev_path} ({friendly})");
+                if grabbed_uinput.is_some() {
+                    eprintln!(
+                        "[media-overlay] grabbed evdev keyboard {} ({}) with uinput pass-through",
+                        kb.dev_path, kb.friendly
+                    );
+                } else {
+                    eprintln!(
+                        "[media-overlay] watching evdev keyboard {} ({}) passively",
+                        kb.dev_path, kb.friendly
+                    );
+                }
+
                 let watched_clone = Arc::clone(watched);
-                let tx_clone = key_tx.clone();
-                let dev_for_thread = dev_path.clone();
+                let specs_clone = Arc::clone(specs);
+                let tx_clone = cmd_tx.clone();
+                let dev_for_thread = kb.dev_path.clone();
                 let _ = thread::Builder::new()
-                    .name(format!("media-overlay-evdev-{}", dev_path.trim_start_matches("/dev/input/")))
+                    .name(format!(
+                        "media-overlay-evdev-{}",
+                        kb.dev_path.trim_start_matches("/dev/input/")
+                    ))
                     .spawn(move || {
                         let mut buf = [0u8; INPUT_EVENT_SIZE];
+                        let mut interceptor = DeviceInterceptor::default();
                         while file.read_exact(&mut buf).is_ok() {
                             let (type_, code, value) = decode_input_event(&buf);
-                            if type_ == EV_KEY && (0..=2).contains(&value) {
-                                let ev = KeyEvent {
-                                    device: dev_for_thread.clone(),
-                                    code,
-                                    value,
-                                };
-                                if tx_clone.send_blocking(ev).is_err() {
-                                    break;
+                            if type_ != EV_KEY || !(0..=2).contains(&value) {
+                                continue;
+                            }
+                            let res = {
+                                let guard = specs_clone.read().unwrap();
+                                interceptor.process_key(&guard, code, value)
+                            };
+                            if let Some(uinput_dev) = &grabbed_uinput
+                                && let Ok(mut out) = uinput_dev.lock()
+                            {
+                                if res.cancel_mod_tap {
+                                    out.emit_inert_tap();
                                 }
+                                if res.forward_key {
+                                    out.emit_key(code, value);
+                                }
+                            }
+                            if let Some(kind) = res.command
+                                && tx_clone.send_blocking(kind.to_command()).is_err()
+                            {
+                                break;
                             }
                         }
                         if let Ok(mut guard) = watched_clone.lock() {
@@ -348,42 +659,40 @@ async fn run_evdev_loop(
     initial_kb: ResolvedKeybindings,
     reload_rx: Receiver<ResolvedKeybindings>,
 ) {
+    let uinput = match UinputKeyboard::create() {
+        Ok(kb) => Some(Arc::new(Mutex::new(kb))),
+        Err(err) => {
+            eprintln!(
+                "[media-overlay] /dev/uinput unavailable ({err}); global shortcuts will run in passive evdev mode (keys may pass through to focused apps)"
+            );
+            None
+        }
+    };
+
     let watched = Arc::new(Mutex::new(HashSet::new()));
-    let (key_tx, key_rx) = async_channel::unbounded::<KeyEvent>();
+    let specs = Arc::new(RwLock::new(build_specs(&initial_kb)));
 
-    attach_new_keyboards(&watched, &key_tx, true);
-
-    let mut specs = build_specs(&initial_kb);
-    let mut device_mods: HashMap<String, ModState> = HashMap::new();
+    attach_new_keyboards(&watched, &specs, &tx, &uinput, true);
 
     enum Event {
-        Key(KeyEvent),
         Reload(Box<ResolvedKeybindings>),
         Rescan,
     }
 
-    let key_stream = key_rx.map(Event::Key);
     let reload_stream = reload_rx.map(|kb| Event::Reload(Box::new(kb)));
     let rescan_stream = async_io::Timer::interval(HOTPLUG_SCAN_INTERVAL).map(|_| Event::Rescan);
-
-    let merged_kr = futures_lite::stream::or(key_stream, reload_stream);
-    let mut merged = std::pin::pin!(futures_lite::stream::or(merged_kr, rescan_stream));
+    let mut merged = std::pin::pin!(futures_lite::stream::or(reload_stream, rescan_stream));
 
     while let Some(event) = merged.next().await {
         match event {
-            Event::Key(ev) => {
-                let mods = device_mods.entry(ev.device).or_default();
-                if let Some(kind) = match_shortcut(&specs, mods, ev.code, ev.value)
-                    && tx.send(kind.to_command()).await.is_err() {
-                        break;
-                    }
-            }
             Event::Reload(new_kb) => {
-                specs = build_specs(&new_kb);
+                if let Ok(mut guard) = specs.write() {
+                    *guard = build_specs(&new_kb);
+                }
                 eprintln!("[media-overlay] reloaded evdev global shortcuts");
             }
             Event::Rescan => {
-                attach_new_keyboards(&watched, &key_tx, false);
+                attach_new_keyboards(&watched, &specs, &tx, &uinput, false);
             }
         }
     }
@@ -493,7 +802,7 @@ mod tests {
     }
 
     #[test]
-    fn matches_press_repeat_and_left_right_modifiers() {
+    fn matches_swallows_and_cancels_mod_tap_with_left_right_modifiers() {
         let specs = vec![
             ShortcutSpec {
                 code: 50, // M
@@ -509,40 +818,156 @@ mod tests {
             },
         ];
 
-        let mut mods = ModState::default();
+        let mut ic = DeviceInterceptor::default();
         // Press both LeftAlt and RightAlt, release RightAlt -> Alt still active.
-        assert_eq!(match_shortcut(&specs, &mut mods, KEY_LEFTALT_U16, 1), None);
-        assert_eq!(match_shortcut(&specs, &mut mods, KEY_RIGHTALT, 1), None);
-        assert_eq!(match_shortcut(&specs, &mut mods, KEY_RIGHTALT, 0), None);
         assert_eq!(
-            match_shortcut(&specs, &mut mods, 50, 1),
-            Some(ShortcutKind::ToggleOverlay)
+            ic.process_key(&specs, KEY_LEFTALT_U16, 1),
+            InterceptResult {
+                command: None,
+                forward_key: true,
+                cancel_mod_tap: false,
+            }
         );
-        // Repeat ignored for non-repeatable toggle.
-        assert_eq!(match_shortcut(&specs, &mut mods, 50, 2), None);
+        assert_eq!(
+            ic.process_key(&specs, KEY_RIGHTALT, 1),
+            InterceptResult {
+                command: None,
+                forward_key: true,
+                cancel_mod_tap: false,
+            }
+        );
+        assert_eq!(
+            ic.process_key(&specs, KEY_RIGHTALT, 0),
+            InterceptResult {
+                command: None,
+                forward_key: true,
+                cancel_mod_tap: false,
+            }
+        );
 
-        // Add Shift -> Alt+Shift+V fires on press and repeat.
-        assert_eq!(match_shortcut(&specs, &mut mods, KEY_LEFTSHIFT, 1), None);
+        // Alt+M press -> swallowed, fires ToggleOverlay, cancels standalone Alt tap.
         assert_eq!(
-            match_shortcut(&specs, &mut mods, 47, 1),
-            Some(ShortcutKind::VolumeDown)
+            ic.process_key(&specs, 50, 1),
+            InterceptResult {
+                command: Some(ShortcutKind::ToggleOverlay),
+                forward_key: false,
+                cancel_mod_tap: true,
+            }
+        );
+        // Repeat ignored for non-repeatable toggle, still swallowed.
+        assert_eq!(
+            ic.process_key(&specs, 50, 2),
+            InterceptResult {
+                command: None,
+                forward_key: false,
+                cancel_mod_tap: false,
+            }
+        );
+        // Release M -> swallowed.
+        assert_eq!(
+            ic.process_key(&specs, 50, 0),
+            InterceptResult {
+                command: None,
+                forward_key: false,
+                cancel_mod_tap: false,
+            }
+        );
+
+        // Add Shift -> Alt+Shift+V fires on press and repeat, no duplicate mod-tap cancel.
+        assert_eq!(
+            ic.process_key(&specs, KEY_LEFTSHIFT, 1),
+            InterceptResult {
+                command: None,
+                forward_key: true,
+                cancel_mod_tap: false,
+            }
         );
         assert_eq!(
-            match_shortcut(&specs, &mut mods, 47, 2),
-            Some(ShortcutKind::VolumeDown)
+            ic.process_key(&specs, 47, 1),
+            InterceptResult {
+                command: Some(ShortcutKind::VolumeDown),
+                forward_key: false,
+                cancel_mod_tap: false,
+            }
         );
-        // Release Alt -> no match.
-        assert_eq!(match_shortcut(&specs, &mut mods, KEY_LEFTALT_U16, 0), None);
-        assert_eq!(match_shortcut(&specs, &mut mods, 47, 1), None);
+        assert_eq!(
+            ic.process_key(&specs, 47, 2),
+            InterceptResult {
+                command: Some(ShortcutKind::VolumeDown),
+                forward_key: false,
+                cancel_mod_tap: false,
+            }
+        );
+        // Release Alt before releasing V -> V release MUST STILL be swallowed.
+        assert_eq!(
+            ic.process_key(&specs, KEY_LEFTALT_U16, 0),
+            InterceptResult {
+                command: None,
+                forward_key: true,
+                cancel_mod_tap: false,
+            }
+        );
+        assert_eq!(
+            ic.process_key(&specs, 47, 0),
+            InterceptResult {
+                command: None,
+                forward_key: false,
+                cancel_mod_tap: false,
+            }
+        );
+        // Release Shift, then plain V passes through normally.
+        let _ = ic.process_key(&specs, KEY_LEFTSHIFT, 0);
+        assert_eq!(
+            ic.process_key(&specs, 47, 1),
+            InterceptResult {
+                command: None,
+                forward_key: true,
+                cancel_mod_tap: false,
+            }
+        );
+        assert_eq!(
+            ic.process_key(&specs, 47, 0),
+            InterceptResult {
+                command: None,
+                forward_key: true,
+                cancel_mod_tap: false,
+            }
+        );
     }
 
     #[test]
-    fn decodes_input_event_payload() {
-        let mut buf = [0u8; INPUT_EVENT_SIZE];
-        let off = 2 * std::mem::size_of::<isize>();
-        buf[off..off + 2].copy_from_slice(&EV_KEY.to_ne_bytes());
-        buf[off + 2..off + 4].copy_from_slice(&50u16.to_ne_bytes());
-        buf[off + 4..off + 8].copy_from_slice(&1i32.to_ne_bytes());
+    fn does_not_swallow_repeat_of_key_pressed_before_modifier() {
+        let specs = vec![ShortcutSpec {
+            code: 47, // V
+            mods: MOD_ALT,
+            kind: ShortcutKind::VolumeUp,
+            allow_repeat: true,
+        }];
+        let mut ic = DeviceInterceptor::default();
+        // Press V first -> forwarded.
+        assert!(ic.process_key(&specs, 47, 1).forward_key);
+        // Press Alt -> forwarded.
+        assert!(ic.process_key(&specs, KEY_LEFTALT_U16, 1).forward_key);
+        // Repeat V -> must not fire shortcut or leave V stuck.
+        assert_eq!(ic.process_key(&specs, 47, 2).command, None);
+        // Release V -> forwarded cleanly to balance the initial press.
+        assert!(ic.process_key(&specs, 47, 0).forward_key);
+    }
+
+    #[test]
+    fn encodes_and_decodes_input_event_payload() {
+        let buf = encode_input_event(EV_KEY, 50, 1);
         assert_eq!(decode_input_event(&buf), (EV_KEY, 50, 1));
+    }
+
+    #[test]
+    fn ioctl_constants_match_linux_abi() {
+        assert_eq!(std::mem::size_of::<UinputSetup>(), 92);
+        assert_eq!(EVIOCGRAB, 0x4004_4590);
+        assert_eq!(UI_DEV_CREATE, 0x0000_5501);
+        assert_eq!(UI_DEV_DESTROY, 0x0000_5502);
+        assert_eq!(UI_DEV_SETUP, 0x405c_5503);
+        assert_eq!(UI_SET_EVBIT, 0x4004_5564);
+        assert_eq!(UI_SET_KEYBIT, 0x4004_5565);
     }
 }

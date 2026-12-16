@@ -1,0 +1,95 @@
+# media-overlay
+
+A fast, Raycast-style media source selector overlay for Linux Wayland written in Rust and [GPUI](https://gpui.rs), running as a pre-warmed `systemd --user` daemon.
+
+Pick a media source once from the centered frameless popup — all subsequent playback, track, seek, and per-input volume shortcuts execute directly against that selected source with sub-millisecond MPRIS2 D-Bus latency.
+
+## Features
+
+- **Raycast-style frameless overlay**: Centered on the primary monitor, transparent rounded card, Gruvbox Dark theme by default, live playback progress bar + timestamps (`m:ss / m:ss`), and app icons / album art.
+- **Persistent target selection**: Selecting a source in the popup locks it in memory (matching across stream pauses/re-indexing). Subsequent hotkeys act directly on that source without reopening the overlay.
+- **Pre-warmed GPUI daemon**: Keeps Wayland/Vulkan/fontconfig resident so the popup opens in ~20 ms, with native `zbus` MPRIS2 D-Bus calls (~0.1 ms) and zero polling loops.
+- **Global shortcuts that win over built-ins**: Registers directly with KDE `org.kde.KGlobalAccel` over D-Bus and unbinds conflicting foreign/built-in shortcuts automatically.
+- **Configurable TOML config & live reload**: Customize themes, individual hex colors, volume/seek steps, and keybindings in `~/.config/media-overlay/config.toml` and reload live while the overlay is open (`Alt+R`).
+
+## Default Keybindings
+
+### Global (active everywhere)
+
+| Keybinding | Action |
+| --- | --- |
+| `Alt+M` | Toggle the media selector overlay |
+| `Alt+P` | Toggle play / pause on the selected source |
+| `Alt+N` | Next track |
+| `Alt+Shift+N` | Previous track |
+| `Alt+.` | Seek forward 5s (supports key repeat) |
+| `Alt+,` | Seek backward 5s (supports key repeat) |
+| `Alt+V` | Increase volume of the selected input (+5%, supports key repeat) |
+| `Alt+Shift+V` | Decrease volume of the selected input (-5%, supports key repeat) |
+
+### Overlay-only (active while the popup is open)
+
+| Keybinding | Action |
+| --- | --- |
+| `Up` / `Down` or `k` / `j` | Navigate media sources |
+| `Enter` or Click | Save highlighted source as target and close popup |
+| `Alt+R` | Reload `config.toml` live (theme, colors, and global shortcuts) |
+| `Esc` / `Alt+M` | Close popup without changing target |
+
+## Installation
+
+### Requirements
+
+- Linux (Wayland; tested on KDE Plasma 6 with PipeWire / `pactl`)
+- Rust toolchain (`cargo`)
+
+### Build, install, and enable autoload
+
+```sh
+./install.sh
+```
+
+`install.sh` builds the release binary, installs it to `~/.local/bin/media-overlay`, seeds `~/.config/media-overlay/config.toml` if absent, installs KWin window rules for frameless centered main-monitor placement, symlinks `media-overlay.service` into `~/.config/systemd/user/`, and enables + starts it on `graphical-session.target`.
+
+## Configuration
+
+Edit `~/.config/media-overlay/config.toml` (see [`config.example.toml`](config.example.toml)):
+
+```toml
+theme = "gruvbox" # "gruvbox" or "midnight"
+volume_step = 5
+seek_step_secs = 5
+
+[keybindings]
+toggle_overlay = "Alt+M"
+play_pause = "Alt+P"
+next = "Alt+N"
+previous = "Alt+Shift+N"
+seek_forward = "Alt+."
+seek_backward = "Alt+,"
+volume_up = "Alt+V"
+volume_down = "Alt+Shift+V"
+reload_config = "Alt+R"
+
+# Optional per-color overrides (#RRGGBB or #RRGGBBAA):
+# [colors]
+# bg = "#282828f5"
+# accent = "#fabd2fff"
+```
+
+Press `Alt+R` while the overlay is open (or run `media-overlay reload`) to apply changes immediately.
+
+## CLI & Benchmarks
+
+```sh
+media-overlay toggle        # toggle overlay
+media-overlay play-pause    # play/pause saved source
+media-overlay next          # next track
+media-overlay prev          # previous track
+media-overlay seek-forward  # +5s
+media-overlay seek-backward # -5s
+media-overlay volume-up     # +5% on saved input
+media-overlay volume-down   # -5% on saved input
+media-overlay reload        # reload config.toml live
+media-overlay bench 30      # run built-in latency benchmarks
+```

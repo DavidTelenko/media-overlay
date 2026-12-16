@@ -1,0 +1,16 @@
+[Unit]
+Description=GPUI Media Input Selector Overlay Daemon
+Documentation=https://github.com/DavidTelenko/media-overlay
+PartOf=graphical-session.target
+After=graphical-session.target pipewire-pulse.service plasma-kglobalaccel.service
+Wants=plasma-kglobalaccel.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/media-overlay daemon
+Restart=on-failure
+RestartSec=2
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=graphical-session.target

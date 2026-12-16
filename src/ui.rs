@@ -1,0 +1,887 @@
+use std::time::{Duration, Instant};
+
+use async_channel::{Receiver, Sender};
+use gpui::prelude::FluentBuilder;
+use gpui::{
+    App, AppContext, Bounds, Context, FocusHandle, Focusable, Global, InteractiveElement,
+    IntoElement, KeyBinding, ObjectFit, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage, Window, WindowBackgroundAppearance,
+    WindowBounds, WindowDecorations, WindowHandle, WindowKind, WindowOptions, actions, div, img,
+    px, rgba, size,
+};
+
+use crate::config::{self, AppConfig, ResolvedKeybindings};
+use crate::ipc::DaemonCommand;
+use crate::media::{self, MediaInput, PlaybackStatus, SavedSource};
+
+const OVERLAY_WIDTH: f32 = 490.0;
+const SINK_CACHE_TTL: Duration = Duration::from_secs(3);
+
+actions!(
+    media_overlay,
+    [
+        MoveDownAction,
+        MoveUpAction,
+        ConfirmSelectAction,
+        HideOverlayAction,
+        PlayPauseAction,
+        NextTrackAction,
+        PrevTrackAction,
+        SeekForwardAction,
+        SeekBackwardAction,
+        VolumeUpAction,
+        VolumeDownAction,
+        ReloadConfigAction,
+    ]
+);
+
+/// Minimal invisible 1x1 keeper window that keeps GPUI's Wayland + Vulkan context pre-warmed.
+struct KeeperView;
+
+impl Render for KeeperView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().bg(rgba(0x00000000))
+    }
+}
+
+pub struct DaemonState {
+    pub config: AppConfig,
+    pub shortcuts_reload_tx: Sender<ResolvedKeybindings>,
+    pub items: Vec<MediaInput>,
+    pub saved_source: Option<SavedSource>,
+    pub popup: Option<WindowHandle<MediaOverlayView>>,
+    pub last_refresh: Instant,
+    pub toast: Option<(String, Instant)>,
+}
+
+impl Global for DaemonState {}
+
+impl DaemonState {
+    fn new(config: AppConfig, shortcuts_reload_tx: Sender<ResolvedKeybindings>) -> Self {
+        let items = media::discover_media();
+        let saved_source = items.first().map(SavedSource::from);
+        Self {
+            config,
+            shortcuts_reload_tx,
+            items,
+            saved_source,
+            popup: None,
+            last_refresh: Instant::now(),
+            toast: None,
+        }
+    }
+
+    fn active_toast(&self) -> Option<&str> {
+        self.toast.as_ref().and_then(|(msg, until)| {
+            if Instant::now() < *until {
+                Some(msg.as_str())
+            } else {
+                None
+            }
+        })
+    }
+
+    fn set_toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some((msg.into(), Instant::now() + Duration::from_secs(2)));
+    }
+
+    fn apply_discovered(&mut self, items: Vec<MediaInput>) {
+        self.items = items;
+        self.last_refresh = Instant::now();
+
+        if let Some(saved) = &mut self.saved_source {
+            if let Some(live) = self.items.iter().find(|i| saved.matches(i)) {
+                if live.sink_input_id.is_some() {
+                    saved.sink_input_id = live.sink_input_id;
+                }
+                if live.mpris_bus.is_some() {
+                    saved.mpris_bus = live.mpris_bus.clone();
+                }
+                saved.last_volume = live.volume;
+                saved.muted = live.muted;
+                saved.app_name = live.app_name.clone();
+            }
+        } else {
+            self.saved_source = self.items.first().map(SavedSource::from);
+        }
+    }
+
+    fn select_by_id(&mut self, id: &str) {
+        if let Some(item) = self.items.iter().find(|i| i.id == id).cloned() {
+            eprintln!(
+                "[media-overlay] saved target source: {} (mpris={:?}, sink={:?})",
+                item.app_name, item.mpris_bus, item.sink_input_id
+            );
+            self.saved_source = Some(SavedSource::from(&item));
+        }
+    }
+}
+
+pub struct MediaOverlayView {
+    focus_handle: FocusHandle,
+    cursor: usize,
+}
+
+impl MediaOverlayView {
+    fn new(cx: &mut Context<Self>) -> Self {
+        let state = cx.global::<DaemonState>();
+        let cursor = state
+            .saved_source
+            .as_ref()
+            .and_then(|s| state.items.iter().position(|i| s.matches(i)))
+            .unwrap_or(0);
+        Self {
+            focus_handle: cx.focus_handle(),
+            cursor,
+        }
+    }
+}
+
+impl Focusable for MediaOverlayView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+fn with_alpha(color: u32, alpha: u8) -> u32 {
+    (color & 0xffff_ff00) | (alpha as u32)
+}
+
+impl Render for MediaOverlayView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let state = cx.global::<DaemonState>();
+        let theme = state.config.theme;
+        let kb = state.config.keybindings.clone();
+        let items = state.items.clone();
+        let saved_source = state.saved_source.clone();
+
+        if !items.is_empty() && self.cursor >= items.len() {
+            self.cursor = items.len() - 1;
+        }
+        let cursor = self.cursor;
+
+        let active_badge = saved_source
+            .as_ref()
+            .map(|s| format!("Target: {}", s.app_name));
+        let toast = state.active_toast().map(ToOwned::to_owned);
+
+        let mut list = div().flex().flex_col().gap(px(6.0));
+
+        if items.is_empty() {
+            list = list.child(
+                div()
+                    .px(px(14.0))
+                    .py(px(20.0))
+                    .rounded(px(10.0))
+                    .bg(rgba(theme.surface))
+                    .text_color(rgba(theme.text_muted))
+                    .text_size(px(13.0))
+                    .child("No active media players or audio streams"),
+            );
+        } else {
+            for (idx, item) in items.iter().enumerate() {
+                let is_saved = saved_source.as_ref().is_some_and(|s| s.matches(item));
+                let is_focused = idx == cursor;
+                let item_id = item.id.clone();
+
+                let status_color = match item.status {
+                    PlaybackStatus::Playing => rgba(theme.playing),
+                    PlaybackStatus::Paused => rgba(theme.paused),
+                    _ => rgba(theme.text_muted),
+                };
+
+                let subtitle = if item.artist.is_empty() {
+                    item.app_name.clone()
+                } else {
+                    format!("{} · {}", item.app_name, item.artist)
+                };
+
+                let (time_label, progress_ratio) = match (item.position_us, item.length_us) {
+                    (Some(pos), Some(len)) if len > 0 => {
+                        let ratio = (pos.max(0) as f32 / len as f32).clamp(0.0, 1.0);
+                        (
+                            format!(
+                                "{} / {}",
+                                media::format_time_us(pos),
+                                media::format_time_us(len)
+                            ),
+                            Some(ratio),
+                        )
+                    }
+                    (Some(pos), None) if pos > 0 => (media::format_time_us(pos), None),
+                    _ if item.muted => ("Muted".to_string(), None),
+                    _ => ("Live".to_string(), None),
+                };
+
+                let bar_width: f32 = 82.0;
+                let bar_fill_w = progress_ratio
+                    .map(|r| (r * bar_width).round())
+                    .unwrap_or(0.0);
+
+                let icon_box = if let Some(path) = &item.icon_path {
+                    div()
+                        .size(px(40.0))
+                        .rounded(px(10.0))
+                        .overflow_hidden()
+                        .bg(rgba(theme.border))
+                        .flex_shrink_0()
+                        .child(
+                            img(path.clone())
+                                .size(px(40.0))
+                                .object_fit(ObjectFit::Cover),
+                        )
+                } else {
+                    div()
+                        .size(px(40.0))
+                        .rounded(px(10.0))
+                        .bg(if is_saved || is_focused {
+                            rgba(with_alpha(theme.accent, 0x38))
+                        } else {
+                            rgba(theme.border)
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .flex_shrink_0()
+                        .text_size(px(18.0))
+                        .text_color(rgba(theme.text))
+                        .child(SharedString::from(item.icon_glyph.clone()))
+                };
+
+                let row = div()
+                    .id(SharedString::from(format!("media-row-{idx}")))
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .rounded(px(11.0))
+                    .border_1()
+                    .border_color(if is_focused {
+                        rgba(theme.border_focus)
+                    } else if is_saved {
+                        rgba(theme.border_active)
+                    } else {
+                        rgba(theme.border)
+                    })
+                    .bg(if is_focused {
+                        rgba(theme.surface_hover)
+                    } else if is_saved {
+                        rgba(theme.surface_active)
+                    } else {
+                        rgba(theme.surface)
+                    })
+                    .hover(move |s| s.bg(rgba(theme.surface_hover)))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |_view, _ev, window, cx| {
+                        cx.global_mut::<DaemonState>().select_by_id(&item_id);
+                        cx.global_mut::<DaemonState>().popup = None;
+                        window.remove_window();
+                    }))
+                    .child(icon_box)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .size(px(7.0))
+                                            .rounded(px(99.0))
+                                            .bg(status_color)
+                                            .flex_shrink_0(),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_size(px(13.5))
+                                            .text_color(rgba(theme.text))
+                                            .child(SharedString::from(item.title.clone())),
+                                    )
+                                    .when(is_saved, |el| {
+                                        el.child(
+                                            div()
+                                                .px(px(6.0))
+                                                .py(px(1.0))
+                                                .rounded(px(5.0))
+                                                .bg(rgba(with_alpha(theme.playing, 0x2a)))
+                                                .text_size(px(10.0))
+                                                .text_color(rgba(theme.playing))
+                                                .flex_shrink_0()
+                                                .child("ACTIVE"),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(11.5))
+                                    .text_color(rgba(theme.text_muted))
+                                    .child(SharedString::from(format!(
+                                        "{} · {}",
+                                        item.status.label(),
+                                        subtitle
+                                    ))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_end()
+                            .gap(px(5.0))
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(if is_focused || is_saved {
+                                        rgba(theme.text)
+                                    } else {
+                                        rgba(theme.text_muted)
+                                    })
+                                    .child(SharedString::from(time_label)),
+                            )
+                            .child(
+                                div()
+                                    .w(px(bar_width))
+                                    .h(px(4.5))
+                                    .rounded(px(99.0))
+                                    .bg(rgba(theme.progress_bg))
+                                    .overflow_hidden()
+                                    .when(progress_ratio.is_some(), |el| {
+                                        el.child(
+                                            div()
+                                                .h(px(4.5))
+                                                .w(px(bar_fill_w))
+                                                .rounded(px(99.0))
+                                                .bg(if is_saved {
+                                                    rgba(theme.progress_fill_active)
+                                                } else if is_focused {
+                                                    rgba(theme.accent)
+                                                } else {
+                                                    rgba(theme.progress_fill)
+                                                }),
+                                        )
+                                    }),
+                            ),
+                    );
+
+                list = list.child(row);
+            }
+        }
+
+        let footer_hints = format!(
+            "{} Play · {}/{} Track · {}/{} ±{}s · {} Reload",
+            kb.play_pause.display,
+            kb.next.display,
+            kb.previous.display,
+            kb.seek_backward.display,
+            kb.seek_forward.display,
+            state.config.seek_step_secs,
+            kb.reload_config.display,
+        );
+
+        div()
+            .track_focus(&self.focus_handle)
+            .key_context("MediaOverlay")
+            .on_action(cx.listener(|view, _: &MoveDownAction, _, cx| {
+                let len = cx.global::<DaemonState>().items.len();
+                if len > 0 {
+                    view.cursor = (view.cursor + 1) % len;
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|view, _: &MoveUpAction, _, cx| {
+                let len = cx.global::<DaemonState>().items.len();
+                if len > 0 {
+                    view.cursor = (view.cursor + len - 1) % len;
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|view, _: &ConfirmSelectAction, window, cx| {
+                let selected_id = cx
+                    .global::<DaemonState>()
+                    .items
+                    .get(view.cursor)
+                    .map(|i| i.id.clone());
+                if let Some(id) = selected_id {
+                    cx.global_mut::<DaemonState>().select_by_id(&id);
+                }
+                cx.global_mut::<DaemonState>().popup = None;
+                window.remove_window();
+            }))
+            .on_action(cx.listener(|_, _: &PlayPauseAction, _, cx| {
+                handle_command(DaemonCommand::PlayPause, cx);
+            }))
+            .on_action(cx.listener(|_, _: &NextTrackAction, _, cx| {
+                handle_command(DaemonCommand::NextTrack, cx);
+            }))
+            .on_action(cx.listener(|_, _: &PrevTrackAction, _, cx| {
+                handle_command(DaemonCommand::PrevTrack, cx);
+            }))
+            .on_action(cx.listener(|_, _: &SeekForwardAction, _, cx| {
+                handle_command(DaemonCommand::SeekForward, cx);
+            }))
+            .on_action(cx.listener(|_, _: &SeekBackwardAction, _, cx| {
+                handle_command(DaemonCommand::SeekBackward, cx);
+            }))
+            .on_action(cx.listener(|_, _: &VolumeUpAction, _, cx| {
+                handle_command(DaemonCommand::VolumeUp, cx);
+            }))
+            .on_action(cx.listener(|_, _: &VolumeDownAction, _, cx| {
+                handle_command(DaemonCommand::VolumeDown, cx);
+            }))
+            .on_action(cx.listener(|_, _: &ReloadConfigAction, _, cx| {
+                handle_command(DaemonCommand::ReloadConfig, cx);
+            }))
+            .on_action(cx.listener(|_, _: &HideOverlayAction, window, cx| {
+                cx.global_mut::<DaemonState>().popup = None;
+                window.remove_window();
+            }))
+            .size_full()
+            .p(px(14.0))
+            .rounded(px(16.0))
+            .bg(rgba(theme.bg))
+            .border_1()
+            .border_color(rgba(theme.border))
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(2.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .text_color(rgba(theme.text))
+                                    .child("Media Source"),
+                            )
+                            .when_some(active_badge, |el, msg| {
+                                el.child(
+                                    div()
+                                        .px(px(7.0))
+                                        .py(px(1.5))
+                                        .rounded(px(6.0))
+                                        .bg(rgba(with_alpha(theme.playing, 0x26)))
+                                        .text_size(px(10.5))
+                                        .text_color(rgba(theme.playing))
+                                        .child(SharedString::from(msg)),
+                                )
+                            })
+                            .when_some(toast, |el, msg| {
+                                el.child(
+                                    div()
+                                        .px(px(7.0))
+                                        .py(px(1.5))
+                                        .rounded(px(6.0))
+                                        .bg(rgba(with_alpha(theme.accent, 0x26)))
+                                        .text_size(px(10.5))
+                                        .text_color(rgba(theme.accent))
+                                        .child(SharedString::from(msg)),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("close-btn")
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(6.0))
+                            .text_size(px(11.0))
+                            .text_color(rgba(theme.text_muted))
+                            .hover(move |s| {
+                                s.bg(rgba(theme.surface_hover))
+                                    .text_color(rgba(theme.text))
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(|_, _, window, cx| {
+                                cx.global_mut::<DaemonState>().popup = None;
+                                window.remove_window();
+                            }))
+                            .child("Esc"),
+                    ),
+            )
+            .child(list)
+            .child(
+                div()
+                    .pt(px(6.0))
+                    .border_t_1()
+                    .border_color(rgba(theme.border))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_size(px(10.5))
+                    .text_color(rgba(theme.text_muted))
+                    .child(SharedString::from(footer_hints))
+                    .child(SharedString::from(kb.toggle_overlay.display)),
+            )
+    }
+}
+
+fn overlay_height(item_count: usize) -> f32 {
+    let rows = item_count.max(1) as f32;
+    (106.0 + rows * 68.0).clamp(174.0, 520.0)
+}
+
+fn open_popup_window(cx: &mut App) {
+    if let Some(handle) = cx.global::<DaemonState>().popup {
+        let alive = handle
+            .update(cx, |view, window, cx| {
+                window.focus(&view.focus_handle);
+                cx.notify();
+            })
+            .is_ok();
+        if alive {
+            return;
+        }
+        cx.global_mut::<DaemonState>().popup = None;
+    }
+
+    let count = cx.global::<DaemonState>().items.len();
+    let win_size = size(px(OVERLAY_WIDTH), px(overlay_height(count)));
+    let primary_display = cx.primary_display().map(|d| d.id());
+    let bounds = WindowBounds::Windowed(Bounds::centered(primary_display, win_size, cx));
+
+    let opts = WindowOptions {
+        window_bounds: Some(bounds),
+        titlebar: None,
+        focus: true,
+        show: true,
+        kind: WindowKind::PopUp,
+        is_movable: true,
+        is_resizable: false,
+        is_minimizable: false,
+        display_id: primary_display,
+        window_background: WindowBackgroundAppearance::Transparent,
+        window_decorations: Some(WindowDecorations::Client),
+        window_min_size: Some(win_size),
+        app_id: Some("media-overlay".into()),
+        ..Default::default()
+    };
+
+    match cx.open_window(opts, |_window, cx| cx.new(MediaOverlayView::new)) {
+        Ok(handle) => {
+            cx.global_mut::<DaemonState>().popup = Some(handle);
+            let _ = handle.update(cx, |view, window, _cx| {
+                window.focus(&view.focus_handle);
+            });
+            spawn_live_progress_ticker(cx);
+        }
+        Err(err) => {
+            eprintln!("[media-overlay] failed to open popup window: {err:#}");
+        }
+    }
+}
+
+fn spawn_live_progress_ticker(cx: &mut App) {
+    cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor()
+                .timer(Duration::from_secs(1))
+                .await;
+
+            let is_open = cx
+                .update(|cx| cx.global::<DaemonState>().popup.is_some())
+                .unwrap_or(false);
+            if !is_open {
+                break;
+            }
+
+            let items = cx
+                .background_executor()
+                .spawn(async move { media::discover_media() })
+                .await;
+
+            let still_open = cx
+                .update(|cx| {
+                    cx.global_mut::<DaemonState>().apply_discovered(items);
+                    if let Some(handle) = cx.global::<DaemonState>().popup {
+                        handle
+                            .update(cx, |_view, _window, cx| {
+                                cx.notify();
+                            })
+                            .is_ok()
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if !still_open {
+                break;
+            }
+        }
+    })
+    .detach();
+}
+
+fn close_popup_window(cx: &mut App) -> bool {
+    let Some(handle) = cx.global_mut::<DaemonState>().popup.take() else {
+        return false;
+    };
+    handle
+        .update(cx, |_view, window, _cx| {
+            window.remove_window();
+        })
+        .is_ok()
+}
+
+fn spawn_async_refresh(cx: &mut App) {
+    cx.spawn(async move |cx| {
+        let items = cx
+            .background_executor()
+            .spawn(async move { media::discover_media() })
+            .await;
+
+        let _ = cx.update(|cx| {
+            cx.global_mut::<DaemonState>().apply_discovered(items);
+            if let Some(handle) = cx.global::<DaemonState>().popup {
+                let _ = handle.update(cx, |_view, _window, cx| {
+                    cx.notify();
+                });
+            }
+        });
+    })
+    .detach();
+}
+
+fn handle_command(cmd: DaemonCommand, cx: &mut App) {
+    match cmd {
+        DaemonCommand::ToggleOverlay => {
+            if !close_popup_window(cx) {
+                open_popup_window(cx);
+                spawn_async_refresh(cx);
+            }
+        }
+        DaemonCommand::ShowOverlay => {
+            open_popup_window(cx);
+            spawn_async_refresh(cx);
+        }
+        DaemonCommand::HideOverlay => {
+            let _ = close_popup_window(cx);
+        }
+        DaemonCommand::Select(id) => {
+            cx.global_mut::<DaemonState>().select_by_id(&id);
+            let _ = close_popup_window(cx);
+        }
+        DaemonCommand::PlayPause => {
+            if let Some(source) = resolve_saved_source(cx) {
+                if let Err(err) = media::toggle_playback_source(&source) {
+                    eprintln!("[media-overlay] play-pause error: {err:#}");
+                }
+                if cx.global::<DaemonState>().popup.is_some() {
+                    spawn_async_refresh(cx);
+                }
+            }
+        }
+        DaemonCommand::NextTrack => {
+            if let Some(source) = resolve_saved_source(cx) {
+                if let Err(err) = media::next_track_source(&source) {
+                    eprintln!("[media-overlay] next error: {err:#}");
+                }
+                if cx.global::<DaemonState>().popup.is_some() {
+                    spawn_async_refresh(cx);
+                }
+            }
+        }
+        DaemonCommand::PrevTrack => {
+            if let Some(source) = resolve_saved_source(cx) {
+                if let Err(err) = media::prev_track_source(&source) {
+                    eprintln!("[media-overlay] previous error: {err:#}");
+                }
+                if cx.global::<DaemonState>().popup.is_some() {
+                    spawn_async_refresh(cx);
+                }
+            }
+        }
+        DaemonCommand::SeekForward => {
+            let secs = cx.global::<DaemonState>().config.seek_step_secs;
+            if let Some(source) = resolve_saved_source(cx) {
+                if let Err(err) = media::seek_source(&source, secs) {
+                    eprintln!("[media-overlay] seek forward error: {err:#}");
+                }
+                if cx.global::<DaemonState>().popup.is_some() {
+                    spawn_async_refresh(cx);
+                }
+            }
+        }
+        DaemonCommand::SeekBackward => {
+            let secs = cx.global::<DaemonState>().config.seek_step_secs;
+            if let Some(source) = resolve_saved_source(cx) {
+                if let Err(err) = media::seek_source(&source, -secs) {
+                    eprintln!("[media-overlay] seek backward error: {err:#}");
+                }
+                if cx.global::<DaemonState>().popup.is_some() {
+                    spawn_async_refresh(cx);
+                }
+            }
+        }
+        DaemonCommand::ReloadConfig => {
+            let new_cfg = config::load_config();
+            let new_kb = new_cfg.keybindings.clone();
+            {
+                let st = cx.global_mut::<DaemonState>();
+                st.config = new_cfg;
+                st.set_toast("Config reloaded");
+                let _ = st.shortcuts_reload_tx.try_send(new_kb.clone());
+            }
+            bind_overlay_keys(cx, &new_kb);
+            if let Some(handle) = cx.global::<DaemonState>().popup {
+                let _ = handle.update(cx, |_view, _window, cx| {
+                    cx.notify();
+                });
+            }
+            eprintln!("[media-overlay] config reloaded");
+        }
+        DaemonCommand::VolumeUp => {
+            let step = cx.global::<DaemonState>().config.volume_step;
+            handle_volume(step, cx);
+        }
+        DaemonCommand::VolumeDown => {
+            let step = cx.global::<DaemonState>().config.volume_step;
+            handle_volume(-step, cx);
+        }
+        DaemonCommand::BenchOpen(reply_tx) => {
+            let _ = close_popup_window(cx);
+            let t0 = Instant::now();
+            open_popup_window(cx);
+            let elapsed_us = t0.elapsed().as_micros() as u64;
+            let _ = close_popup_window(cx);
+            let _ = reply_tx.send(elapsed_us);
+        }
+    }
+}
+
+fn handle_volume(delta: i32, cx: &mut App) {
+    let needs_refresh = {
+        let st = cx.global::<DaemonState>();
+        st.saved_source.as_ref().is_none_or(|s| {
+            s.sink_input_id.is_none() || st.last_refresh.elapsed() >= SINK_CACHE_TTL
+        })
+    };
+    if needs_refresh {
+        let items = media::discover_media();
+        cx.global_mut::<DaemonState>().apply_discovered(items);
+    }
+
+    let updated = {
+        let st = cx.global_mut::<DaemonState>();
+        if let Some(source) = st.saved_source.as_mut() {
+            if let Err(err) = media::adjust_volume_source(source, delta) {
+                eprintln!("[media-overlay] volume error: {err:#}");
+            }
+            let vol = source.last_volume;
+            let muted = source.muted;
+            let snapshot = source.clone();
+            for item in &mut st.items {
+                if snapshot.matches(item) {
+                    item.volume = vol;
+                    item.muted = muted;
+                }
+            }
+            true
+        } else {
+            false
+        }
+    };
+
+    if updated {
+        if let Some(handle) = cx.global::<DaemonState>().popup {
+            let _ = handle.update(cx, |_view, _window, cx| {
+                cx.notify();
+            });
+        }
+    }
+}
+
+fn resolve_saved_source(cx: &mut App) -> Option<SavedSource> {
+    let st = cx.global_mut::<DaemonState>();
+    if st.saved_source.is_none() {
+        let items = media::discover_media();
+        st.apply_discovered(items);
+    }
+    st.saved_source.clone()
+}
+
+fn bind_overlay_keys(cx: &mut App, kb: &ResolvedKeybindings) {
+    cx.clear_key_bindings();
+    cx.bind_keys([
+        KeyBinding::new("down", MoveDownAction, Some("MediaOverlay")),
+        KeyBinding::new("j", MoveDownAction, Some("MediaOverlay")),
+        KeyBinding::new("up", MoveUpAction, Some("MediaOverlay")),
+        KeyBinding::new("k", MoveUpAction, Some("MediaOverlay")),
+        KeyBinding::new("enter", ConfirmSelectAction, Some("MediaOverlay")),
+        KeyBinding::new(&kb.play_pause.gpui_key, PlayPauseAction, Some("MediaOverlay")),
+        KeyBinding::new(&kb.next.gpui_key, NextTrackAction, Some("MediaOverlay")),
+        KeyBinding::new(&kb.previous.gpui_key, PrevTrackAction, Some("MediaOverlay")),
+        KeyBinding::new(&kb.seek_forward.gpui_key, SeekForwardAction, Some("MediaOverlay")),
+        KeyBinding::new(&kb.seek_backward.gpui_key, SeekBackwardAction, Some("MediaOverlay")),
+        KeyBinding::new(&kb.volume_up.gpui_key, VolumeUpAction, Some("MediaOverlay")),
+        KeyBinding::new(&kb.volume_down.gpui_key, VolumeDownAction, Some("MediaOverlay")),
+        KeyBinding::new(&kb.reload_config.gpui_key, ReloadConfigAction, Some("MediaOverlay")),
+        KeyBinding::new("escape", HideOverlayAction, Some("MediaOverlay")),
+        KeyBinding::new(&kb.toggle_overlay.gpui_key, HideOverlayAction, Some("MediaOverlay")),
+    ]);
+}
+
+pub fn run_prewarmed_gpui_daemon(
+    rx: Receiver<DaemonCommand>,
+    config: AppConfig,
+    shortcuts_reload_tx: Sender<ResolvedKeybindings>,
+) {
+    gpui::Application::new().run(move |cx: &mut App| {
+        let kb = config.keybindings.clone();
+        cx.set_global(DaemonState::new(config, shortcuts_reload_tx));
+        bind_overlay_keys(cx, &kb);
+
+        let keeper_opts = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                gpui::point(px(0.0), px(0.0)),
+                size(px(1.0), px(1.0)),
+            ))),
+            titlebar: None,
+            focus: false,
+            show: false,
+            kind: WindowKind::PopUp,
+            is_movable: false,
+            is_resizable: false,
+            is_minimizable: true,
+            window_background: WindowBackgroundAppearance::Transparent,
+            window_decorations: Some(WindowDecorations::Client),
+            app_id: Some("media-overlay-keeper".into()),
+            ..Default::default()
+        };
+        let _keeper = cx.open_window(keeper_opts, |_window, cx| cx.new(|_| KeeperView));
+
+        eprintln!("[media-overlay] pre-warmed GPUI daemon running");
+
+        cx.spawn(async move |cx| {
+            while let Ok(cmd) = rx.recv().await {
+                let _ = cx.update(|cx| {
+                    handle_command(cmd, cx);
+                });
+            }
+        })
+        .detach();
+    });
+}

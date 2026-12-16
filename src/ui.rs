@@ -890,11 +890,13 @@ fn handle_volume(delta: i32, cx: &mut App) {
 
 fn handle_cycle_source(forward: bool, cx: &mut App) {
     let items = media::discover_media();
-    let new_idx = {
+    let (new_idx, selected_item) = {
         let st = cx.global_mut::<DaemonState>();
         st.items = items;
         st.last_refresh = Instant::now();
-        st.cycle_source(forward)
+        let idx = st.cycle_source(forward);
+        let item = idx.and_then(|i| st.items.get(i).cloned());
+        (idx, item)
     };
 
     if let Some(handle) = cx.global::<DaemonState>().popup {
@@ -904,6 +906,12 @@ fn handle_cycle_source(forward: bool, cx: &mut App) {
             }
             cx.notify();
         });
+    } else if let Some(item) = selected_item {
+        cx.background_executor()
+            .spawn(async move {
+                media::notify_source_selected(&item);
+            })
+            .detach();
     }
 }
 

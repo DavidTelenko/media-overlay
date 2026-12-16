@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Context, Result};
@@ -888,6 +889,59 @@ pub fn adjust_volume_source(source: &mut SavedSource, delta_percent: i32) -> Res
     adjust_volume_with_backend(source, delta_percent, &LiveVolumeBackend)
 }
 
+fn format_source_notification(item: &MediaInput) -> (String, String, String) {
+    let summary = item.app_name.clone();
+    let body = if !item.title.is_empty() && item.title != item.app_name {
+        if item.artist.is_empty() {
+            item.title.clone()
+        } else {
+            format!("{} · {}", item.title, item.artist)
+        }
+    } else {
+        item.status.label().to_string()
+    };
+    let icon = item
+        .icon_path
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "audio-x-generic".to_string());
+    (summary, body, icon)
+}
+
+/// Show a transient, self-replacing desktop notification for the newly selected media source.
+pub fn notify_source_selected(item: &MediaInput) {
+    static LAST_ID: AtomicU32 = AtomicU32::new(0);
+
+    let Some(conn) = dbus_conn() else {
+        return;
+    };
+    let (summary, body, icon) = format_source_notification(item);
+    let replaces_id = LAST_ID.load(Ordering::Relaxed);
+    let mut hints: HashMap<&str, Value<'_>> = HashMap::new();
+    hints.insert("transient", Value::Bool(true));
+    hints.insert("urgency", Value::U8(0));
+
+    if let Ok(reply) = conn.call_method(
+        Some("org.freedesktop.Notifications"),
+        "/org/freedesktop/Notifications",
+        Some("org.freedesktop.Notifications"),
+        "Notify",
+        &(
+            "Media Overlay",
+            replaces_id,
+            icon.as_str(),
+            summary.as_str(),
+            body.as_str(),
+            Vec::<&str>::new(),
+            hints,
+            1500_i32,
+        ),
+    ) && let Ok(id) = reply.body().deserialize::<u32>()
+    {
+        LAST_ID.store(id, Ordering::Relaxed);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1034,5 +1088,56 @@ mod tests {
         assert_eq!(resolve_discovered_volume(Some(42), Some(100)), 42);
         assert_eq!(resolve_discovered_volume(None, Some(65)), 65);
         assert_eq!(resolve_discovered_volume(None, None), 100);
+    }
+
+    #[test]
+    fn formats_source_notification_with_track_artist_and_icon_fallbacks() {
+        let base = MediaInput {
+            id: "mpris:spotify".into(),
+            app_key: "spotify".into(),
+            app_name: "Spotify".into(),
+            title: "Time".into(),
+            artist: "Pink Floyd".into(),
+            status: PlaybackStatus::Playing,
+            volume: 100,
+            muted: false,
+            sink_input_id: None,
+            mpris_bus: Some("org.mpris.MediaPlayer2.spotify".into()),
+            position_us: None,
+            length_us: None,
+            icon_path: Some(PathBuf::from("/tmp/spotify.png")),
+            icon_glyph: "♫".into(),
+        };
+
+        assert_eq!(
+            format_source_notification(&base),
+            (
+                "Spotify".into(),
+                "Time · Pink Floyd".into(),
+                "/tmp/spotify.png".into()
+            )
+        );
+
+        let no_artist = MediaInput {
+            artist: String::new(),
+            icon_path: None,
+            ..base.clone()
+        };
+        assert_eq!(
+            format_source_notification(&no_artist),
+            ("Spotify".into(), "Time".into(), "audio-x-generic".into())
+        );
+
+        let same_title = MediaInput {
+            title: "Spotify".into(),
+            artist: String::new(),
+            status: PlaybackStatus::Paused,
+            icon_path: None,
+            ..base
+        };
+        assert_eq!(
+            format_source_notification(&same_title),
+            ("Spotify".into(), "Paused".into(), "audio-x-generic".into())
+        );
     }
 }

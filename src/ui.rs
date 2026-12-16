@@ -3,11 +3,11 @@ use std::time::{Duration, Instant};
 use async_channel::{Receiver, Sender};
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, AppContext, Bounds, Context, FocusHandle, Focusable, Global, InteractiveElement,
-    IntoElement, KeyBinding, ObjectFit, ParentElement, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, StyledImage, Window, WindowBackgroundAppearance,
-    WindowBounds, WindowDecorations, WindowHandle, WindowKind, WindowOptions, actions, div, img,
-    point, px, rgba, size, svg,
+    App, AppContext, BorderStyle, Bounds, Context, Corners, Edges, FocusHandle, Focusable, Global,
+    InteractiveElement, IntoElement, KeyBinding, ObjectFit, ParentElement, Render, ScrollHandle,
+    SharedString, StatefulInteractiveElement, Styled, StyledImage, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowHandle, WindowKind,
+    WindowOptions, actions, canvas, div, img, point, px, quad, rgba, size, svg,
 };
 
 use crate::assets;
@@ -15,14 +15,20 @@ use crate::config::{self, AppConfig, ResolvedKeybindings};
 use crate::ipc::DaemonCommand;
 use crate::media::{self, MediaInput, PlaybackStatus, SavedSource};
 
-const OVERLAY_WIDTH: f32 = 490.0;
+const WINDOW_MARGIN: f32 = 10.0;
+const CARD_WIDTH: f32 = 490.0;
+const CARD_PADDING: f32 = 14.0;
+const CARD_BORDER: f32 = 2.0;
+const CARD_GAP: f32 = 10.0;
+const CARD_RADIUS: f32 = 16.0;
 const MAX_VISIBLE_ITEMS: usize = 3;
 const ROW_HEIGHT: f32 = 64.0;
 const ROW_GAP: f32 = 6.0;
 const HEADER_HEIGHT: f32 = 24.0;
 const FOOTER_HEIGHT: f32 = 24.0;
-// Root padding (14*2) + root border (1*2) + root flex gaps (10*2) + header + footer.
-const CHROME_HEIGHT: f32 = 28.0 + 2.0 + 20.0 + HEADER_HEIGHT + FOOTER_HEIGHT;
+// Card padding + card border + flex gaps between header/list/footer + header + footer.
+const CHROME_HEIGHT: f32 =
+    CARD_PADDING * 2.0 + CARD_BORDER * 2.0 + CARD_GAP * 2.0 + HEADER_HEIGHT + FOOTER_HEIGHT;
 // Guard against GPUI 0.2.2's WaylandWindow::drop race where destroying a window before
 // the compositor's initial wp_fractional_scale_v1 event arrives panics in blade-graphics.
 const POPUP_MIN_LIFETIME: Duration = Duration::from_millis(250);
@@ -473,80 +479,34 @@ impl Render for MediaOverlayView {
             kb.reload_config.display,
         );
 
-        div()
-            .track_focus(&self.focus_handle)
-            .key_context("MediaOverlay")
-            .on_action(cx.listener(|view, _: &MoveDownAction, _, cx| {
-                let len = cx.global::<DaemonState>().items.len();
-                if len > 0 {
-                    view.cursor = (view.cursor + 1) % len;
-                    view.ensure_cursor_visible(len);
-                    cx.notify();
-                }
-            }))
-            .on_action(cx.listener(|view, _: &MoveUpAction, _, cx| {
-                let len = cx.global::<DaemonState>().items.len();
-                if len > 0 {
-                    view.cursor = (view.cursor + len - 1) % len;
-                    view.ensure_cursor_visible(len);
-                    cx.notify();
-                }
-            }))
-            .on_action(cx.listener(|view, _: &ConfirmSelectAction, window, cx| {
-                let selected_id = cx
-                    .global::<DaemonState>()
-                    .items
-                    .get(view.cursor)
-                    .map(|i| i.id.clone());
-                if let Some(id) = selected_id {
-                    cx.global_mut::<DaemonState>().select_by_id(&id);
-                }
-                cx.global_mut::<DaemonState>().popup = None;
-                window.remove_window();
-            }))
-            .on_action(cx.listener(|_, _: &PlayPauseAction, _, cx| {
-                handle_command(DaemonCommand::PlayPause, cx);
-            }))
-            .on_action(cx.listener(|_, _: &NextTrackAction, _, cx| {
-                handle_command(DaemonCommand::NextTrack, cx);
-            }))
-            .on_action(cx.listener(|_, _: &PrevTrackAction, _, cx| {
-                handle_command(DaemonCommand::PrevTrack, cx);
-            }))
-            .on_action(cx.listener(|_, _: &SeekForwardAction, _, cx| {
-                handle_command(DaemonCommand::SeekForward, cx);
-            }))
-            .on_action(cx.listener(|_, _: &SeekBackwardAction, _, cx| {
-                handle_command(DaemonCommand::SeekBackward, cx);
-            }))
-            .on_action(cx.listener(|_, _: &VolumeUpAction, _, cx| {
-                handle_command(DaemonCommand::VolumeUp, cx);
-            }))
-            .on_action(cx.listener(|_, _: &VolumeDownAction, _, cx| {
-                handle_command(DaemonCommand::VolumeDown, cx);
-            }))
-            .on_action(cx.listener(|_, _: &NextSourceAction, _, cx| {
-                handle_command(DaemonCommand::NextSource, cx);
-            }))
-            .on_action(cx.listener(|_, _: &PrevSourceAction, _, cx| {
-                handle_command(DaemonCommand::PrevSource, cx);
-            }))
-            .on_action(cx.listener(|_, _: &ReloadConfigAction, _, cx| {
-                handle_command(DaemonCommand::ReloadConfig, cx);
-            }))
-            .on_action(cx.listener(|_, _: &HideOverlayAction, window, cx| {
-                cx.global_mut::<DaemonState>().popup = None;
-                window.remove_window();
-            }))
+        let card_bg = rgba(theme.bg);
+        let card_border = rgba(theme.border);
+        // Paint the card background and border as a single rounded quad instead of relying on
+        // GPUI's 4-strip ContentMask border pass, which clips 1px left/right borders on Wayland.
+        let card_frame = canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                window.paint_quad(quad(
+                    bounds,
+                    Corners::all(px(CARD_RADIUS)),
+                    card_bg,
+                    Edges::all(px(CARD_BORDER)),
+                    card_border,
+                    BorderStyle::Solid,
+                ));
+            },
+        )
+        .absolute()
+        .inset_0();
+
+        let card = div()
+            .relative()
             .size_full()
-            .p(px(14.0))
-            .rounded(px(16.0))
-            .bg(rgba(theme.bg))
-            .border_1()
-            .border_color(rgba(theme.border))
+            .p(px(CARD_PADDING + CARD_BORDER))
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(CARD_GAP))
+            .child(card_frame)
             .child(
                 div()
                     .h(px(HEADER_HEIGHT))
@@ -632,7 +592,77 @@ impl Render for MediaOverlayView {
                     .text_color(rgba(theme.text_muted))
                     .child(SharedString::from(footer_hints))
                     .child(SharedString::from(kb.toggle_overlay.display)),
-            )
+            );
+
+        div()
+            .track_focus(&self.focus_handle)
+            .key_context("MediaOverlay")
+            .on_action(cx.listener(|view, _: &MoveDownAction, _, cx| {
+                let len = cx.global::<DaemonState>().items.len();
+                if len > 0 {
+                    view.cursor = (view.cursor + 1) % len;
+                    view.ensure_cursor_visible(len);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|view, _: &MoveUpAction, _, cx| {
+                let len = cx.global::<DaemonState>().items.len();
+                if len > 0 {
+                    view.cursor = (view.cursor + len - 1) % len;
+                    view.ensure_cursor_visible(len);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|view, _: &ConfirmSelectAction, window, cx| {
+                let selected_id = cx
+                    .global::<DaemonState>()
+                    .items
+                    .get(view.cursor)
+                    .map(|i| i.id.clone());
+                if let Some(id) = selected_id {
+                    cx.global_mut::<DaemonState>().select_by_id(&id);
+                }
+                cx.global_mut::<DaemonState>().popup = None;
+                window.remove_window();
+            }))
+            .on_action(cx.listener(|_, _: &PlayPauseAction, _, cx| {
+                handle_command(DaemonCommand::PlayPause, cx);
+            }))
+            .on_action(cx.listener(|_, _: &NextTrackAction, _, cx| {
+                handle_command(DaemonCommand::NextTrack, cx);
+            }))
+            .on_action(cx.listener(|_, _: &PrevTrackAction, _, cx| {
+                handle_command(DaemonCommand::PrevTrack, cx);
+            }))
+            .on_action(cx.listener(|_, _: &SeekForwardAction, _, cx| {
+                handle_command(DaemonCommand::SeekForward, cx);
+            }))
+            .on_action(cx.listener(|_, _: &SeekBackwardAction, _, cx| {
+                handle_command(DaemonCommand::SeekBackward, cx);
+            }))
+            .on_action(cx.listener(|_, _: &VolumeUpAction, _, cx| {
+                handle_command(DaemonCommand::VolumeUp, cx);
+            }))
+            .on_action(cx.listener(|_, _: &VolumeDownAction, _, cx| {
+                handle_command(DaemonCommand::VolumeDown, cx);
+            }))
+            .on_action(cx.listener(|_, _: &NextSourceAction, _, cx| {
+                handle_command(DaemonCommand::NextSource, cx);
+            }))
+            .on_action(cx.listener(|_, _: &PrevSourceAction, _, cx| {
+                handle_command(DaemonCommand::PrevSource, cx);
+            }))
+            .on_action(cx.listener(|_, _: &ReloadConfigAction, _, cx| {
+                handle_command(DaemonCommand::ReloadConfig, cx);
+            }))
+            .on_action(cx.listener(|_, _: &HideOverlayAction, window, cx| {
+                cx.global_mut::<DaemonState>().popup = None;
+                window.remove_window();
+            }))
+            .size_full()
+            .p(px(WINDOW_MARGIN))
+            .bg(rgba(0x0000_0000))
+            .child(card)
     }
 }
 
@@ -641,8 +671,16 @@ fn list_height(item_count: usize) -> f32 {
     visible as f32 * ROW_HEIGHT + visible.saturating_sub(1) as f32 * ROW_GAP
 }
 
+fn overlay_width() -> f32 {
+    CARD_WIDTH + WINDOW_MARGIN * 2.0
+}
+
 fn overlay_height(item_count: usize) -> f32 {
-    CHROME_HEIGHT + list_height(item_count)
+    WINDOW_MARGIN * 2.0 + CHROME_HEIGHT + list_height(item_count)
+}
+
+fn overlay_size(item_count: usize) -> gpui::Size<gpui::Pixels> {
+    size(px(overlay_width()), px(overlay_height(item_count)))
 }
 
 fn scroll_offset_for_cursor(cursor: usize, item_count: usize, current_scroll_top: f32) -> f32 {
@@ -668,7 +706,7 @@ fn scroll_offset_for_cursor(cursor: usize, item_count: usize, current_scroll_top
 }
 
 fn sync_popup_window_size(window: &mut Window, item_count: usize) {
-    let target = size(px(OVERLAY_WIDTH), px(overlay_height(item_count)));
+    let target = overlay_size(item_count);
     if window.viewport_size() != target {
         window.resize(target);
     }
@@ -689,7 +727,7 @@ fn open_popup_window(cx: &mut App) {
     }
 
     let count = cx.global::<DaemonState>().items.len();
-    let win_size = size(px(OVERLAY_WIDTH), px(overlay_height(count)));
+    let win_size = overlay_size(count);
     let primary_display = cx.primary_display().map(|d| d.id());
     let bounds = WindowBounds::Windowed(Bounds::centered(primary_display, win_size, cx));
 
@@ -1172,6 +1210,8 @@ mod tests {
 
     #[test]
     fn overlay_height_fits_up_to_three_items_and_caps_above_three() {
+        let outer = WINDOW_MARGIN * 2.0;
+
         assert_eq!(list_height(0), ROW_HEIGHT);
         assert_eq!(list_height(1), ROW_HEIGHT);
         assert_eq!(list_height(2), 2.0 * ROW_HEIGHT + ROW_GAP);
@@ -1179,15 +1219,27 @@ mod tests {
         assert_eq!(list_height(4), list_height(3));
         assert_eq!(list_height(10), list_height(3));
 
-        assert_eq!(overlay_height(0), CHROME_HEIGHT + list_height(1));
-        assert_eq!(overlay_height(1), CHROME_HEIGHT + ROW_HEIGHT);
-        assert_eq!(overlay_height(2), CHROME_HEIGHT + 2.0 * ROW_HEIGHT + ROW_GAP);
+        assert_eq!(overlay_width(), CARD_WIDTH + outer);
+        assert_eq!(overlay_height(0), outer + CHROME_HEIGHT + list_height(1));
+        assert_eq!(overlay_height(1), outer + CHROME_HEIGHT + ROW_HEIGHT);
+        assert_eq!(
+            overlay_height(2),
+            outer + CHROME_HEIGHT + 2.0 * ROW_HEIGHT + ROW_GAP
+        );
         assert_eq!(
             overlay_height(3),
-            CHROME_HEIGHT + 3.0 * ROW_HEIGHT + 2.0 * ROW_GAP
+            outer + CHROME_HEIGHT + 3.0 * ROW_HEIGHT + 2.0 * ROW_GAP
         );
         assert_eq!(overlay_height(4), overlay_height(3));
         assert_eq!(overlay_height(8), overlay_height(3));
+
+        let sz = overlay_size(3);
+        assert_eq!(sz.width, px(CARD_WIDTH + outer));
+        assert_eq!(sz.height, px(overlay_height(3)));
+        const {
+            assert!(WINDOW_MARGIN > 0.0);
+            assert!(CARD_BORDER >= 2.0);
+        }
     }
 
     #[test]

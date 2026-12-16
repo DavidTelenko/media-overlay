@@ -63,7 +63,7 @@ impl ThemePalette {
             surface: 0xffff_ff07,
             surface_hover: 0x818c_f830,
             surface_active: 0x34d3_9914,
-            border: 0xffff_ff18,
+            border: 0xffff_ff38,
             border_focus: 0x818c_f8bb,
             border_active: 0x34d3_9966,
             text: 0xf8fa_fcff,
@@ -1156,5 +1156,16 @@ mod tests {
         assert!(parse_keybinding("Alt+Shift").is_err());
         assert!(parse_keybinding("Alt+NotAKey").is_err());
         assert!(parse_keybinding("Alt+F25").is_err());
+    }
+
+    #[test]
+    fn builtin_themes_have_visible_border_alpha() {
+        for palette in [ThemePalette::gruvbox(), ThemePalette::midnight()] {
+            let alpha = (palette.border & 0xff) as u8;
+            assert!(
+                alpha >= 0x30,
+                "expected visible border alpha (>= 0x30), got 0x{alpha:02x}"
+            );
+        }
     }
 }

@@ -12,4 +12,4 @@
 
 - Move item that is done from TODO into HISTORY (do this only when relevant).
 - Run `cargo install --path .`.
-- Send `notify-send` message with really succint status using the current agent's own icon (e.g., `claude` for Claude, `antigravity` for Antigravity, etc.).
+- Send notification via `notify -i <agent> <summary> [body]` with really succinct status using the current agent's own icon (e.g., `claude` for Claude, `antigravity` for Antigravity, etc.).

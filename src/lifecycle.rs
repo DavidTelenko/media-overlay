@@ -127,6 +127,56 @@ fn systemd_unit_path() -> PathBuf {
     home_dir().join(".config/systemd/user/media-overlay.service")
 }
 
+fn app_icon_path_for(xdg_data_home: Option<&str>, home: &str) -> PathBuf {
+    let data_home = xdg_data_home
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(home).join(".local/share"));
+    data_home.join("icons/hicolor/scalable/apps/media-overlay.svg")
+}
+
+fn app_icon_path() -> PathBuf {
+    let xdg = std::env::var("XDG_DATA_HOME").ok();
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    app_icon_path_for(xdg.as_deref(), &home)
+}
+
+fn refresh_icon_cache(icon_path: &std::path::Path) {
+    // icon_path is <data_home>/icons/hicolor/scalable/apps/media-overlay.svg
+    if let Some(hicolor_dir) = icon_path
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        && has_cmd("gtk-update-icon-cache")
+    {
+        let _ = Command::new("gtk-update-icon-cache")
+            .args(["-f", "-t"])
+            .arg(hicolor_dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+fn install_app_icon() -> Result<PathBuf> {
+    let icon_path = app_icon_path();
+    if let Some(parent) = icon_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&icon_path, crate::assets::APP_ICON_SVG)
+        .with_context(|| format!("failed to write {}", icon_path.display()))?;
+    refresh_icon_cache(&icon_path);
+    Ok(icon_path)
+}
+
+pub fn ensure_app_icon_installed() {
+    let icon_path = app_icon_path();
+    if !icon_path.exists() {
+        let _ = install_app_icon();
+    }
+}
+
 fn systemd_unit_content(exe_str: &str, env: DesktopEnv) -> String {
     let (after_extra, wants_line) = match env {
         DesktopEnv::Kde => (
@@ -229,6 +279,9 @@ pub fn run_setup() -> Result<()> {
         .with_context(|| format!("failed to write {}", unit_path.display()))?;
     println!("==> Installed systemd user unit at {}", unit_path.display());
 
+    let icon_path = install_app_icon()?;
+    println!("==> Installed app icon at {}", icon_path.display());
+
     // Run desktop-environment-specific setup procedure.
     if let Some((name, script)) = env.env_script() {
         run_env_script(name, script, "setup")?;
@@ -287,6 +340,13 @@ pub fn run_uninstall() -> Result<()> {
         if p.exists() {
             let _ = std::fs::remove_file(p);
         }
+    }
+
+    let icon_path = app_icon_path();
+    if icon_path.symlink_metadata().is_ok() {
+        let _ = std::fs::remove_file(&icon_path);
+        refresh_icon_cache(&icon_path);
+        println!("==> Removed {}", icon_path.display());
     }
 
     let local_bin = home_dir().join(".local/bin/media-overlay");
@@ -349,6 +409,22 @@ mod tests {
         let gnome_unit = systemd_unit_content("/usr/bin/media-overlay", DesktopEnv::Gnome);
         assert!(!gnome_unit.contains("plasma-kglobalaccel.service"));
         assert!(gnome_unit.contains("ExecStart=/usr/bin/media-overlay daemon"));
+    }
+
+    #[test]
+    fn app_icon_path_uses_xdg_data_home_or_local_share() {
+        assert_eq!(
+            app_icon_path_for(Some("/custom/data"), "/home/alice"),
+            PathBuf::from("/custom/data/icons/hicolor/scalable/apps/media-overlay.svg")
+        );
+        assert_eq!(
+            app_icon_path_for(None, "/home/alice"),
+            PathBuf::from("/home/alice/.local/share/icons/hicolor/scalable/apps/media-overlay.svg")
+        );
+        assert_eq!(
+            app_icon_path_for(Some("  "), "/home/alice"),
+            PathBuf::from("/home/alice/.local/share/icons/hicolor/scalable/apps/media-overlay.svg")
+        );
     }
 
     #[test]

@@ -1,3 +1,4 @@
+mod assets;
 mod bench;
 mod config;
 mod ipc;
@@ -116,6 +117,7 @@ fn main() -> Result<()> {
 }
 
 fn run_daemon() -> Result<()> {
+    lifecycle::ensure_app_icon_installed();
     let cfg = config::load_config();
     let (tx, rx) = async_channel::unbounded::<DaemonCommand>();
     let (reload_tx, reload_rx) = async_channel::unbounded::<config::ResolvedKeybindings>();

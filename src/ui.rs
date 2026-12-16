@@ -7,9 +7,10 @@ use gpui::{
     IntoElement, KeyBinding, ObjectFit, ParentElement, Render, ScrollHandle, SharedString,
     StatefulInteractiveElement, Styled, StyledImage, Window, WindowBackgroundAppearance,
     WindowBounds, WindowDecorations, WindowHandle, WindowKind, WindowOptions, actions, div, img,
-    point, px, rgba, size,
+    point, px, rgba, size, svg,
 };
 
+use crate::assets;
 use crate::config::{self, AppConfig, ResolvedKeybindings};
 use crate::ipc::DaemonCommand;
 use crate::media::{self, MediaInput, PlaybackStatus, SavedSource};
@@ -208,6 +209,14 @@ fn with_alpha(color: u32, alpha: u8) -> u32 {
     (color & 0xffff_ff00) | (alpha as u32)
 }
 
+fn status_icon_path(status: PlaybackStatus) -> &'static str {
+    match status {
+        PlaybackStatus::Playing => assets::ICON_PLAY,
+        PlaybackStatus::Paused => assets::ICON_PAUSE,
+        PlaybackStatus::Stopped | PlaybackStatus::Unknown => assets::ICON_STOP,
+    }
+}
+
 impl Render for MediaOverlayView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = cx.global::<DaemonState>();
@@ -366,10 +375,10 @@ impl Render for MediaOverlayView {
                                     .items_center()
                                     .gap(px(6.0))
                                     .child(
-                                        div()
-                                            .size(px(7.0))
-                                            .rounded(px(99.0))
-                                            .bg(status_color)
+                                        svg()
+                                            .path(status_icon_path(item.status))
+                                            .size(px(12.0))
+                                            .text_color(status_color)
                                             .flex_shrink_0(),
                                     )
                                     .child(
@@ -385,15 +394,11 @@ impl Render for MediaOverlayView {
                                     )
                                     .when(is_saved, |el| {
                                         el.child(
-                                            div()
-                                                .px(px(6.0))
-                                                .py(px(1.0))
-                                                .rounded(px(5.0))
-                                                .bg(rgba(with_alpha(theme.playing, 0x2a)))
-                                                .text_size(px(10.0))
+                                            svg()
+                                                .path(assets::ICON_ACTIVE)
+                                                .size(px(13.0))
                                                 .text_color(rgba(theme.playing))
-                                                .flex_shrink_0()
-                                                .child("ACTIVE"),
+                                                .flex_shrink_0(),
                                         )
                                     }),
                             )
@@ -555,6 +560,12 @@ impl Render for MediaOverlayView {
                             .flex()
                             .items_center()
                             .gap(px(8.0))
+                            .child(
+                                img(assets::ICON_APP)
+                                    .size(px(18.0))
+                                    .rounded(px(4.0))
+                                    .flex_shrink_0(),
+                            )
                             .child(
                                 div()
                                     .text_size(px(13.5))
@@ -1051,7 +1062,9 @@ pub fn run_prewarmed_gpui_daemon(
     config: AppConfig,
     shortcuts_reload_tx: Sender<ResolvedKeybindings>,
 ) {
-    gpui::Application::new().run(move |cx: &mut App| {
+    gpui::Application::new()
+        .with_assets(assets::EmbeddedAssets)
+        .run(move |cx: &mut App| {
         let kb = config.keybindings.clone();
         cx.set_global(DaemonState::new(config, shortcuts_reload_tx));
         bind_overlay_keys(cx, &kb);
@@ -1219,5 +1232,13 @@ mod tests {
         assert_eq!(offset, pitch);
         offset = scroll_offset_for_cursor(0, 5, offset);
         assert_eq!(offset, 0.0);
+    }
+
+    #[test]
+    fn status_icon_maps_each_playback_state() {
+        assert_eq!(status_icon_path(PlaybackStatus::Playing), assets::ICON_PLAY);
+        assert_eq!(status_icon_path(PlaybackStatus::Paused), assets::ICON_PAUSE);
+        assert_eq!(status_icon_path(PlaybackStatus::Stopped), assets::ICON_STOP);
+        assert_eq!(status_icon_path(PlaybackStatus::Unknown), assets::ICON_STOP);
     }
 }

@@ -903,7 +903,7 @@ fn format_source_notification(item: &MediaInput) -> (String, String, String) {
         .icon_path
         .as_ref()
         .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "audio-x-generic".to_string());
+        .unwrap_or_else(|| "media-overlay".to_string());
     (summary, body, icon)
 }
 
@@ -929,6 +929,7 @@ impl NotificationBackend for LiveNotificationBackend<'_> {
         let mut hints: HashMap<&str, Value<'_>> = HashMap::new();
         hints.insert("transient", Value::Bool(true));
         hints.insert("urgency", Value::U8(0));
+        hints.insert("desktop-entry", Value::Str("media-overlay".into()));
 
         let reply = self
             .0
@@ -1166,7 +1167,7 @@ mod tests {
         };
         assert_eq!(
             format_source_notification(&no_artist),
-            ("Spotify".into(), "Time".into(), "audio-x-generic".into())
+            ("Spotify".into(), "Time".into(), "media-overlay".into())
         );
 
         let same_title = MediaInput {
@@ -1178,7 +1179,7 @@ mod tests {
         };
         assert_eq!(
             format_source_notification(&same_title),
-            ("Spotify".into(), "Paused".into(), "audio-x-generic".into())
+            ("Spotify".into(), "Paused".into(), "media-overlay".into())
         );
     }
 

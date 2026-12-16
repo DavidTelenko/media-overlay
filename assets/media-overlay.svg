@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bg" x1="16" y1="8" x2="112" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2c2927"/>
+      <stop offset="100%" stop-color="#171616"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="16" y1="8" x2="112" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fbf1c7" stop-opacity="0.22"/>
+      <stop offset="50%" stop-color="#fe8019" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.35"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="64" cy="64" r="46" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fe8019" stop-opacity="0.34"/>
+      <stop offset="65%" stop-color="#fb4934" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#171616" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="accent" x1="26" y1="24" x2="104" y2="104" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fabd2f"/>
+      <stop offset="55%" stop-color="#fe8019"/>
+      <stop offset="100%" stop-color="#fb4934"/>
+    </linearGradient>
+    <linearGradient id="play" x1="50" y1="40" x2="86" y2="88" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fbf1c7"/>
+      <stop offset="100%" stop-color="#fabd2f"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#bg)" stroke="url(#rim)" stroke-width="2"/>
+  <circle cx="64" cy="64" r="46" fill="url(#glow)"/>
+
+  <!-- Layered audio wave arcs -->
+  <path d="M 35 42 A 36 36 0 0 0 35 86" fill="none" stroke="url(#accent)" stroke-width="6.5" stroke-linecap="round"/>
+  <path d="M 93 42 A 36 36 0 0 1 93 86" fill="none" stroke="url(#accent)" stroke-width="6.5" stroke-linecap="round"/>
+  <path d="M 46 31 A 36 36 0 0 1 82 31" fill="none" stroke="url(#accent)" stroke-width="4.5" stroke-linecap="round" stroke-opacity="0.65"/>
+  <path d="M 46 97 A 36 36 0 0 0 82 97" fill="none" stroke="url(#accent)" stroke-width="4.5" stroke-linecap="round" stroke-opacity="0.65"/>
+
+  <!-- Central glass disc -->
+  <circle cx="64" cy="64" r="24" fill="#1d2021" fill-opacity="0.72" stroke="#fabd2f" stroke-opacity="0.28" stroke-width="1.5"/>
+
+  <!-- Play glyph -->
+  <path d="M 57.5 51.6 C 57.5 49.4 59.9 48.1 61.8 49.2 L 77.6 58.6 C 79.4 59.7 79.4 62.3 77.6 63.4 L 61.8 72.8 C 59.9 73.9 57.5 72.6 57.5 70.4 Z" transform="translate(0 3)" fill="url(#play)"/>
+
+  <!-- Active indicator dot -->
+  <circle cx="96" cy="32" r="5" fill="#b8bb26"/>
+  <circle cx="96" cy="32" r="8.5" fill="none" stroke="#b8bb26" stroke-opacity="0.4" stroke-width="2"/>
+</svg>

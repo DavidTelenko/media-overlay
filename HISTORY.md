@@ -6,3 +6,4 @@
 - [x] fix: revert evdev to native per-DE global shortcuts (KDE KGlobalAccel / GNOME gsettings) with embedded per-DE setup scripts.
 - [x] feat: add alt+> and alt+< to iterate over current sources without opening menu with alt+m.
 - [x] fix: ensure all sources are visible in overlay, currently if there's more than 4 items it tends to clip the last item. Ensure that the size of the overlay fits 3 items and then it just scrolls to the next one.
+- [x] feat: add icons to the overlay (play/paused/stopped, recording-style active circle) and a custom media-overlay SVG icon for the overlay header, notifications, and hicolor icon theme.

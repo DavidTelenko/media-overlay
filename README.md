@@ -58,7 +58,17 @@ Or from a local clone:
 ./install.sh
 ```
 
-`media-overlay setup` installs `~/.config/systemd/user/media-overlay.service`, seeds `~/.config/media-overlay/config.toml` if absent, configures KDE KWin window rules for frameless centered main-monitor placement, and enables + starts the service on `graphical-session.target`.
+`media-overlay setup` dynamically generates `~/.config/systemd/user/media-overlay.service` pointing to the active binary path, seeds `~/.config/media-overlay/config.toml` if absent, configures KDE KWin window rules for frameless centered main-monitor placement, and enables + starts the service on `graphical-session.target`.
+
+### Local Development
+
+For fast local iteration without pushing to GitHub:
+
+```sh
+./dev.sh
+```
+
+This installs the local working tree using Cargo's `fast-dev` profile (`opt-level = 1`, incremental, no LTO) and re-runs `media-overlay setup` to ensure the systemd unit references the current binary and restarts the live daemon immediately. Run `./install.sh` for a full optimized release build.
 
 ### Uninstall
 

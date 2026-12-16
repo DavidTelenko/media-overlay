@@ -217,7 +217,9 @@ fn unregister_kglobalaccel() {
 }
 
 pub fn run_setup() -> Result<()> {
-    let exe = std::env::current_exe().context("failed to determine current executable path")?;
+    let raw_exe =
+        std::env::current_exe().context("failed to determine current executable path")?;
+    let exe = std::fs::canonicalize(&raw_exe).unwrap_or(raw_exe);
     let exe_str = exe.to_string_lossy();
 
     // Seed default config if none exists (never overwrite existing config or dotfiles symlink).

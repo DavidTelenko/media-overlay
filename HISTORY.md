@@ -1,0 +1,5 @@
+# HISTORY
+
+- [x] fix: when I set a volume and then use +5 bind it resets the volume level to whatever is set in the app (e.g spotify). Use native MPRIS volume control where possible.
+- [x] fix: make sure that when I press the keybind there is no printable effect in any input buffer.
+- [x] chore: organize scripts in a directory.

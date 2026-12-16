@@ -236,7 +236,26 @@ pub fn spawn_global_shortcuts(
         });
 }
 
+fn action_id_for(spec: &ShortcutSpec) -> Vec<String> {
+    vec![
+        COMPONENT_UNIQUE.to_string(),
+        spec.action_unique.to_string(),
+        COMPONENT_FRIENDLY.to_string(),
+        spec.action_friendly.to_string(),
+    ]
+}
+
 async fn apply_specs(kga: &KGlobalAccelProxy<'_>, specs: &[ShortcutSpec]) -> Result<()> {
+    // Clear existing bindings for our actions first so swapping or reassigning
+    // keys between media-overlay actions on live reload cannot self-conflict.
+    for spec in specs {
+        let action_id = action_id_for(spec);
+        kga.do_register(action_id.clone()).await?;
+        let _ = kga
+            .set_shortcut(action_id, vec![], SET_PRESENT_NO_AUTOLOADING)
+            .await;
+    }
+
     for spec in specs {
         if let Ok(existing) = kga.get_global_shortcuts_by_key(spec.key).await {
             for (unique, friendly, comp_unique, comp_friendly, _, _, _, _) in existing {
@@ -261,21 +280,21 @@ async fn apply_specs(kga: &KGlobalAccelProxy<'_>, specs: &[ShortcutSpec]) -> Res
             }
         }
 
-        let action_id = vec![
-            COMPONENT_UNIQUE.to_string(),
-            spec.action_unique.to_string(),
-            COMPONENT_FRIENDLY.to_string(),
-            spec.action_friendly.to_string(),
-        ];
-
-        kga.do_register(action_id.clone()).await?;
+        let action_id = action_id_for(spec);
         let assigned = kga
             .set_shortcut(action_id, vec![spec.key], SET_PRESENT_NO_AUTOLOADING)
             .await?;
-        eprintln!(
-            "[media-overlay] registered global shortcut {} -> {:?}",
-            spec.action_unique, assigned
-        );
+        if assigned.is_empty() || assigned == [0] {
+            eprintln!(
+                "[media-overlay] warning: global shortcut {} failed to bind key {:#x} (assigned {:?})",
+                spec.action_unique, spec.key, assigned
+            );
+        } else {
+            eprintln!(
+                "[media-overlay] registered global shortcut {} -> {:?}",
+                spec.action_unique, assigned
+            );
+        }
     }
     Ok(())
 }

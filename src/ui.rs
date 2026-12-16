@@ -795,12 +795,20 @@ fn handle_command(cmd: DaemonCommand, cx: &mut App) {
             }
         }
         DaemonCommand::ReloadConfig => {
-            let new_cfg = config::load_config();
+            let (new_cfg, warnings) = config::load_config_with_warnings();
             let new_kb = new_cfg.keybindings.clone();
             {
                 let st = cx.global_mut::<DaemonState>();
                 st.config = new_cfg;
-                st.set_toast("Config reloaded");
+                if warnings.is_empty() {
+                    st.set_toast("Config reloaded");
+                } else {
+                    st.set_toast(format!(
+                        "Config reloaded ({} warning{})",
+                        warnings.len(),
+                        if warnings.len() == 1 { "" } else { "s" }
+                    ));
+                }
                 let _ = st.shortcuts_reload_tx.try_send(new_kb.clone());
             }
             bind_overlay_keys(cx, &new_kb);

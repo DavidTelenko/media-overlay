@@ -1,17 +1,37 @@
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::Path;
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
-use anyhow::{Context, Result};
 use async_channel::{Receiver, Sender};
 use futures_lite::StreamExt;
-use zbus::zvariant::OwnedObjectPath;
-use zbus::{Connection, proxy};
 
-use crate::config::ResolvedKeybindings;
+use crate::config::{MOD_ALT, MOD_CTRL, MOD_META, MOD_SHIFT, ResolvedKeybindings};
 use crate::ipc::DaemonCommand;
 
-const COMPONENT_UNIQUE: &str = "media-overlay";
-const COMPONENT_FRIENDLY: &str = "Media Overlay";
+const EV_KEY: u16 = 1;
+
+const KEY_A: usize = 30;
+const KEY_M: usize = 50;
+const KEY_LEFTALT: usize = 56;
+
+const KEY_LEFTCTRL: u16 = 29;
+const KEY_LEFTSHIFT: u16 = 42;
+const KEY_RIGHTSHIFT: u16 = 54;
+const KEY_LEFTALT_U16: u16 = 56;
+const KEY_RIGHTCTRL: u16 = 97;
+const KEY_RIGHTALT: u16 = 100;
+const KEY_LEFTMETA: u16 = 125;
+const KEY_RIGHTMETA: u16 = 126;
+
+// Linux `struct input_event`: `timeval` (2 * isize) + `type` (u16) + `code` (u16) + `value` (i32).
+const INPUT_EVENT_SIZE: usize = 2 * std::mem::size_of::<isize>() + 8;
+
+const HOTPLUG_SCAN_INTERVAL: Duration = Duration::from_secs(5);
 
 const GNOME_MEDIA_KEYS_SCHEMA: &str = "org.gnome.settings-daemon.plugins.media-keys";
 const GNOME_CUSTOM_KEYBINDING_SCHEMA: &str =
@@ -19,10 +39,7 @@ const GNOME_CUSTOM_KEYBINDING_SCHEMA: &str =
 const GNOME_CUSTOM_PATH_PREFIX: &str =
     "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/media-overlay-";
 
-// KGlobalAccel flags: SetPresent (0x2) | NoAutoloading (0x4)
-const SET_PRESENT_NO_AUTOLOADING: u32 = 0x2 | 0x4;
-
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ShortcutKind {
     PlayPause,
     NextTrack,
@@ -51,10 +68,8 @@ impl ShortcutKind {
 
 #[derive(Debug, Clone)]
 struct ShortcutSpec {
-    action_unique: &'static str,
-    action_friendly: &'static str,
-    key: i32,
-    gtk_accel: String,
+    code: u16,
+    mods: u8,
     kind: ShortcutKind,
     allow_repeat: bool,
 }
@@ -62,130 +77,256 @@ struct ShortcutSpec {
 fn build_specs(kb: &ResolvedKeybindings) -> Vec<ShortcutSpec> {
     vec![
         ShortcutSpec {
-            action_unique: "play-pause",
-            action_friendly: "Toggle Selected Media Playback",
-            key: kb.play_pause.qt_key,
-            gtk_accel: kb.play_pause.gtk_accel.clone(),
+            code: kb.play_pause.evdev_code,
+            mods: kb.play_pause.evdev_mods,
             kind: ShortcutKind::PlayPause,
             allow_repeat: false,
         },
         ShortcutSpec {
-            action_unique: "next",
-            action_friendly: "Selected Media Next Track",
-            key: kb.next.qt_key,
-            gtk_accel: kb.next.gtk_accel.clone(),
+            code: kb.next.evdev_code,
+            mods: kb.next.evdev_mods,
             kind: ShortcutKind::NextTrack,
             allow_repeat: false,
         },
         ShortcutSpec {
-            action_unique: "previous",
-            action_friendly: "Selected Media Previous Track",
-            key: kb.previous.qt_key,
-            gtk_accel: kb.previous.gtk_accel.clone(),
+            code: kb.previous.evdev_code,
+            mods: kb.previous.evdev_mods,
             kind: ShortcutKind::PrevTrack,
             allow_repeat: false,
         },
         ShortcutSpec {
-            action_unique: "seek-forward",
-            action_friendly: "Selected Media Seek Forward",
-            key: kb.seek_forward.qt_key,
-            gtk_accel: kb.seek_forward.gtk_accel.clone(),
+            code: kb.seek_forward.evdev_code,
+            mods: kb.seek_forward.evdev_mods,
             kind: ShortcutKind::SeekForward,
             allow_repeat: true,
         },
         ShortcutSpec {
-            action_unique: "seek-backward",
-            action_friendly: "Selected Media Seek Backward",
-            key: kb.seek_backward.qt_key,
-            gtk_accel: kb.seek_backward.gtk_accel.clone(),
+            code: kb.seek_backward.evdev_code,
+            mods: kb.seek_backward.evdev_mods,
             kind: ShortcutKind::SeekBackward,
             allow_repeat: true,
         },
         ShortcutSpec {
-            action_unique: "volume-up",
-            action_friendly: "Selected Media Volume Up",
-            key: kb.volume_up.qt_key,
-            gtk_accel: kb.volume_up.gtk_accel.clone(),
+            code: kb.volume_up.evdev_code,
+            mods: kb.volume_up.evdev_mods,
             kind: ShortcutKind::VolumeUp,
             allow_repeat: true,
         },
         ShortcutSpec {
-            action_unique: "volume-down",
-            action_friendly: "Selected Media Volume Down",
-            key: kb.volume_down.qt_key,
-            gtk_accel: kb.volume_down.gtk_accel.clone(),
+            code: kb.volume_down.evdev_code,
+            mods: kb.volume_down.evdev_mods,
             kind: ShortcutKind::VolumeDown,
             allow_repeat: true,
         },
         ShortcutSpec {
-            action_unique: "toggle-overlay",
-            action_friendly: "Toggle Media Overlay",
-            key: kb.toggle_overlay.qt_key,
-            gtk_accel: kb.toggle_overlay.gtk_accel.clone(),
+            code: kb.toggle_overlay.evdev_code,
+            mods: kb.toggle_overlay.evdev_mods,
             kind: ShortcutKind::ToggleOverlay,
             allow_repeat: false,
         },
     ]
 }
 
-type ShortcutInfoTuple = (
-    String,
-    String,
-    String,
-    String,
-    String,
-    String,
-    Vec<i32>,
-    Vec<i32>,
-);
-
-#[proxy(
-    interface = "org.kde.KGlobalAccel",
-    default_service = "org.kde.kglobalaccel",
-    default_path = "/kglobalaccel"
-)]
-trait KGlobalAccel {
-    #[zbus(name = "doRegister")]
-    fn do_register(&self, action_id: Vec<String>) -> zbus::Result<()>;
-
-    #[zbus(name = "setShortcut")]
-    fn set_shortcut(
-        &self,
-        action_id: Vec<String>,
-        keys: Vec<i32>,
-        flags: u32,
-    ) -> zbus::Result<Vec<i32>>;
-
-    #[zbus(name = "setForeignShortcut")]
-    fn set_foreign_shortcut(&self, action_id: Vec<String>, keys: Vec<i32>) -> zbus::Result<()>;
-
-    #[zbus(name = "getGlobalShortcutsByKey")]
-    fn get_global_shortcuts_by_key(&self, key: i32) -> zbus::Result<Vec<ShortcutInfoTuple>>;
-
-    #[zbus(name = "getComponent")]
-    fn get_component(&self, component_unique: &str) -> zbus::Result<OwnedObjectPath>;
+#[derive(Debug, Default, Clone, Copy)]
+struct ModState {
+    lshift: bool,
+    rshift: bool,
+    lctrl: bool,
+    rctrl: bool,
+    lalt: bool,
+    ralt: bool,
+    lmeta: bool,
+    rmeta: bool,
 }
 
-#[proxy(
-    interface = "org.kde.kglobalaccel.Component",
-    default_service = "org.kde.kglobalaccel"
-)]
-trait KGlobalAccelComponent {
-    #[zbus(signal, name = "globalShortcutPressed")]
-    fn global_shortcut_pressed(
-        &self,
-        component_unique: String,
-        shortcut_unique: String,
-        timestamp: i64,
-    ) -> zbus::Result<()>;
+impl ModState {
+    fn update(&mut self, code: u16, value: i32) -> bool {
+        let pressed = value != 0;
+        match code {
+            KEY_LEFTSHIFT => self.lshift = pressed,
+            KEY_RIGHTSHIFT => self.rshift = pressed,
+            KEY_LEFTCTRL => self.lctrl = pressed,
+            KEY_RIGHTCTRL => self.rctrl = pressed,
+            KEY_LEFTALT_U16 => self.lalt = pressed,
+            KEY_RIGHTALT => self.ralt = pressed,
+            KEY_LEFTMETA => self.lmeta = pressed,
+            KEY_RIGHTMETA => self.rmeta = pressed,
+            _ => return false,
+        }
+        true
+    }
 
-    #[zbus(signal, name = "globalShortcutRepeated")]
-    fn global_shortcut_repeated(
-        &self,
-        component_unique: String,
-        shortcut_unique: String,
-        timestamp: i64,
-    ) -> zbus::Result<()>;
+    fn bits(self) -> u8 {
+        let mut mask = 0;
+        if self.lshift || self.rshift {
+            mask |= MOD_SHIFT;
+        }
+        if self.lctrl || self.rctrl {
+            mask |= MOD_CTRL;
+        }
+        if self.lalt || self.ralt {
+            mask |= MOD_ALT;
+        }
+        if self.lmeta || self.rmeta {
+            mask |= MOD_META;
+        }
+        mask
+    }
+}
+
+#[derive(Debug)]
+struct KeyEvent {
+    device: String,
+    code: u16,
+    value: i32,
+}
+
+fn has_sysfs_cap_bit(caps_line: &str, bit: usize) -> bool {
+    let word_bits = usize::BITS as usize;
+    let target_word = bit / word_bits;
+    let target_offset = bit % word_bits;
+    let Some(hex_word) = caps_line.split_whitespace().rev().nth(target_word) else {
+        return false;
+    };
+    usize::from_str_radix(hex_word, 16)
+        .map(|val| (val & (1usize << target_offset)) != 0)
+        .unwrap_or(false)
+}
+
+fn is_keyboard_caps(ev_caps: &str, key_caps: &str) -> bool {
+    has_sysfs_cap_bit(ev_caps, EV_KEY as usize)
+        && has_sysfs_cap_bit(key_caps, KEY_A)
+        && has_sysfs_cap_bit(key_caps, KEY_M)
+        && has_sysfs_cap_bit(key_caps, KEY_LEFTALT)
+}
+
+fn decode_input_event(buf: &[u8; INPUT_EVENT_SIZE]) -> (u16, u16, i32) {
+    let off = 2 * std::mem::size_of::<isize>();
+    let type_ = u16::from_ne_bytes([buf[off], buf[off + 1]]);
+    let code = u16::from_ne_bytes([buf[off + 2], buf[off + 3]]);
+    let value = i32::from_ne_bytes([buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7]]);
+    (type_, code, value)
+}
+
+fn discover_keyboard_devices() -> Vec<(String, String)> {
+    let Ok(entries) = fs::read_dir("/sys/class/input") else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with("event") {
+            continue;
+        }
+        let dev_dir = entry.path().join("device");
+        let Ok(ev_caps) = fs::read_to_string(dev_dir.join("capabilities/ev")) else {
+            continue;
+        };
+        let Ok(key_caps) = fs::read_to_string(dev_dir.join("capabilities/key")) else {
+            continue;
+        };
+        if !is_keyboard_caps(&ev_caps, &key_caps) {
+            continue;
+        }
+        let dev_path = format!("/dev/input/{name}");
+        if Path::new(&dev_path).exists() {
+            let friendly = fs::read_to_string(dev_dir.join("name"))
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|_| name.clone());
+            found.push((dev_path, friendly));
+        }
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    found
+}
+
+fn match_shortcut(
+    specs: &[ShortcutSpec],
+    mods: &mut ModState,
+    code: u16,
+    value: i32,
+) -> Option<ShortcutKind> {
+    if mods.update(code, value) {
+        return None;
+    }
+    if value != 1 && value != 2 {
+        return None;
+    }
+    let current_mods = mods.bits();
+    specs
+        .iter()
+        .find(|s| s.code == code && s.mods == current_mods && (value == 1 || s.allow_repeat))
+        .map(|s| s.kind)
+}
+
+fn attach_new_keyboards(
+    watched: &Arc<Mutex<HashSet<String>>>,
+    key_tx: &Sender<KeyEvent>,
+    log_empty_hint: bool,
+) {
+    let keyboards = discover_keyboard_devices();
+    let mut permission_denied = false;
+    let mut newly_attached = 0usize;
+
+    for (dev_path, friendly) in keyboards {
+        {
+            let guard = watched.lock().unwrap();
+            if guard.contains(&dev_path) {
+                continue;
+            }
+        }
+        match File::open(&dev_path) {
+            Ok(mut file) => {
+                {
+                    let mut guard = watched.lock().unwrap();
+                    if !guard.insert(dev_path.clone()) {
+                        continue;
+                    }
+                }
+                newly_attached += 1;
+                eprintln!("[media-overlay] watching evdev keyboard {dev_path} ({friendly})");
+                let watched_clone = Arc::clone(watched);
+                let tx_clone = key_tx.clone();
+                let dev_for_thread = dev_path.clone();
+                let _ = thread::Builder::new()
+                    .name(format!("media-overlay-evdev-{}", dev_path.trim_start_matches("/dev/input/")))
+                    .spawn(move || {
+                        let mut buf = [0u8; INPUT_EVENT_SIZE];
+                        while file.read_exact(&mut buf).is_ok() {
+                            let (type_, code, value) = decode_input_event(&buf);
+                            if type_ == EV_KEY && (0..=2).contains(&value) {
+                                let ev = KeyEvent {
+                                    device: dev_for_thread.clone(),
+                                    code,
+                                    value,
+                                };
+                                if tx_clone.send_blocking(ev).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        if let Ok(mut guard) = watched_clone.lock() {
+                            guard.remove(&dev_for_thread);
+                        }
+                    });
+            }
+            Err(err) => {
+                if err.kind() == std::io::ErrorKind::PermissionDenied {
+                    permission_denied = true;
+                }
+            }
+        }
+    }
+
+    if log_empty_hint && newly_attached == 0 {
+        if permission_denied {
+            eprintln!(
+                "[media-overlay] evdev global shortcuts unavailable: permission denied on /dev/input/event* (add user to 'input' group: sudo usermod -aG input $USER)"
+            );
+        } else {
+            eprintln!("[media-overlay] evdev global shortcuts: no keyboard devices found");
+        }
+    }
 }
 
 pub fn spawn_global_shortcuts(
@@ -197,308 +338,77 @@ pub fn spawn_global_shortcuts(
         .name("media-overlay-shortcuts".into())
         .spawn(move || {
             async_io::block_on(async move {
-                match run_kglobalaccel_loop(tx, initial_kb.clone(), reload_rx.clone()).await {
-                    Ok(()) => return,
-                    Err(kga_err) => {
-                        if is_gnome_shortcuts_available() {
-                            if let Err(gnome_err) =
-                                run_gnome_shortcuts_loop(initial_kb, reload_rx).await
-                            {
-                                eprintln!(
-                                    "[media-overlay] GNOME global shortcuts failed: {gnome_err:#}"
-                                );
-                            }
-                            return;
-                        }
-                        eprintln!("[media-overlay] global shortcuts unavailable: {kga_err:#}");
-                    }
-                }
+                run_evdev_loop(tx, initial_kb, reload_rx).await;
             });
         });
 }
 
-async fn apply_specs(kga: &KGlobalAccelProxy<'_>, specs: &[ShortcutSpec]) -> Result<()> {
-    for spec in specs {
-        if let Ok(existing) = kga.get_global_shortcuts_by_key(spec.key).await {
-            for (unique, friendly, comp_unique, comp_friendly, _, _, _, _) in existing {
-                if comp_unique != COMPONENT_UNIQUE {
-                    let foreign_id = vec![
-                        comp_unique.clone(),
-                        unique.clone(),
-                        comp_friendly,
-                        friendly,
-                    ];
-                    if let Err(err) = kga.set_foreign_shortcut(foreign_id, vec![]).await {
-                        eprintln!(
-                            "[media-overlay] failed to unbind conflicting shortcut {comp_unique}/{unique}: {err}"
-                        );
-                    } else {
-                        eprintln!(
-                            "[media-overlay] overrode conflicting shortcut {comp_unique}/{unique} for {}",
-                            spec.action_unique
-                        );
-                    }
-                }
-            }
-        }
-
-        let action_id = vec![
-            COMPONENT_UNIQUE.to_string(),
-            spec.action_unique.to_string(),
-            COMPONENT_FRIENDLY.to_string(),
-            spec.action_friendly.to_string(),
-        ];
-
-        kga.do_register(action_id.clone()).await?;
-        let assigned = kga
-            .set_shortcut(action_id, vec![spec.key], SET_PRESENT_NO_AUTOLOADING)
-            .await?;
-        eprintln!(
-            "[media-overlay] registered global shortcut {} -> {:?}",
-            spec.action_unique, assigned
-        );
-    }
-    Ok(())
-}
-
-async fn run_kglobalaccel_loop(
+async fn run_evdev_loop(
     tx: Sender<DaemonCommand>,
     initial_kb: ResolvedKeybindings,
     reload_rx: Receiver<ResolvedKeybindings>,
-) -> Result<()> {
-    let conn = Connection::session().await?;
-    let kga = KGlobalAccelProxy::new(&conn).await?;
+) {
+    let watched = Arc::new(Mutex::new(HashSet::new()));
+    let (key_tx, key_rx) = async_channel::unbounded::<KeyEvent>();
+
+    attach_new_keyboards(&watched, &key_tx, true);
 
     let mut specs = build_specs(&initial_kb);
-    apply_specs(&kga, &specs).await?;
-
-    let comp_path = kga.get_component(COMPONENT_UNIQUE).await?;
-    let component = KGlobalAccelComponentProxy::builder(&conn)
-        .path(comp_path)?
-        .build()
-        .await?;
-
-    let pressed = component.receive_global_shortcut_pressed().await?;
-    let repeated = component.receive_global_shortcut_repeated().await?;
+    let mut device_mods: HashMap<String, ModState> = HashMap::new();
 
     enum Event {
-        Pressed(String),
-        Repeated(String),
+        Key(KeyEvent),
         Reload(ResolvedKeybindings),
+        Rescan,
     }
 
-    let pressed_stream = pressed.map(|sig| sig.args().ok().map(|a| Event::Pressed(a.shortcut_unique)));
-    let repeated_stream = repeated.map(|sig| sig.args().ok().map(|a| Event::Repeated(a.shortcut_unique)));
-    let reload_stream = reload_rx.map(|kb| Some(Event::Reload(kb)));
+    let key_stream = key_rx.map(Event::Key);
+    let reload_stream = reload_rx.map(Event::Reload);
+    let rescan_stream = async_io::Timer::interval(HOTPLUG_SCAN_INTERVAL).map(|_| Event::Rescan);
 
-    let key_stream = futures_lite::stream::or(pressed_stream, repeated_stream);
-    let mut merged = std::pin::pin!(futures_lite::stream::or(key_stream, reload_stream));
+    let merged_kr = futures_lite::stream::or(key_stream, reload_stream);
+    let mut merged = std::pin::pin!(futures_lite::stream::or(merged_kr, rescan_stream));
 
-    while let Some(maybe_event) = merged.next().await {
-        let Some(event) = maybe_event else {
-            continue;
-        };
+    while let Some(event) = merged.next().await {
         match event {
+            Event::Key(ev) => {
+                let mods = device_mods.entry(ev.device).or_default();
+                if let Some(kind) = match_shortcut(&specs, mods, ev.code, ev.value) {
+                    if tx.send(kind.to_command()).await.is_err() {
+                        break;
+                    }
+                }
+            }
             Event::Reload(new_kb) => {
                 specs = build_specs(&new_kb);
-                if let Err(err) = apply_specs(&kga, &specs).await {
-                    eprintln!("[media-overlay] failed to rebind global shortcuts: {err:#}");
-                }
+                eprintln!("[media-overlay] reloaded evdev global shortcuts");
             }
-            Event::Pressed(action) => {
-                if let Some(spec) = specs.iter().find(|s| s.action_unique == action) {
-                    if tx.send(spec.kind.to_command()).await.is_err() {
-                        break;
-                    }
-                }
-            }
-            Event::Repeated(action) => {
-                if let Some(spec) = specs.iter().find(|s| s.action_unique == action) {
-                    if spec.allow_repeat && tx.send(spec.kind.to_command()).await.is_err() {
-                        break;
-                    }
-                }
+            Event::Rescan => {
+                attach_new_keyboards(&watched, &key_tx, false);
             }
         }
     }
-
-    Ok(())
 }
 
-fn is_gnome_shortcuts_available() -> bool {
-    Command::new("gsettings")
+/// Remove any legacy `media-overlay-*` GNOME custom keybindings registered by earlier versions.
+pub fn unregister_gnome_shortcuts() {
+    let has_schema = Command::new("gsettings")
         .args(["list-keys", GNOME_MEDIA_KEYS_SCHEMA])
         .output()
-        .is_ok_and(|o| o.status.success())
-}
-
-fn current_exe_command() -> String {
-    std::env::current_exe()
-        .ok()
-        .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
-        .and_then(|p| p.to_str().map(ToOwned::to_owned))
-        .unwrap_or_else(|| "media-overlay".to_string())
-}
-
-fn read_gnome_custom_paths() -> Result<Vec<String>> {
-    let out = Command::new("gsettings")
+        .is_ok_and(|o| o.status.success());
+    if !has_schema {
+        return;
+    }
+    let Ok(out) = Command::new("gsettings")
         .args(["get", GNOME_MEDIA_KEYS_SCHEMA, "custom-keybindings"])
         .output()
-        .context("failed to invoke gsettings get")?;
-    if !out.status.success() {
-        anyhow::bail!(
-            "gsettings get custom-keybindings failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    Ok(parse_gsettings_str_list(&String::from_utf8_lossy(&out.stdout)))
-}
-
-fn write_gnome_custom_paths(paths: &[String]) -> Result<()> {
-    let val = format_gsettings_str_list(paths);
-    let out = Command::new("gsettings")
-        .args(["set", GNOME_MEDIA_KEYS_SCHEMA, "custom-keybindings", &val])
-        .output()
-        .context("failed to invoke gsettings set")?;
-    if !out.status.success() {
-        anyhow::bail!(
-            "gsettings set custom-keybindings failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    Ok(())
-}
-
-fn read_gnome_binding(path: &str) -> Option<String> {
-    let schema = format!("{GNOME_CUSTOM_KEYBINDING_SCHEMA}:{path}");
-    let out = Command::new("gsettings")
-        .args(["get", &schema, "binding"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    Some(raw.trim_matches('\'').to_string())
-}
-
-fn normalize_gtk_accel(accel: &str) -> String {
-    let lower = accel.trim().to_ascii_lowercase();
-    let mut mods: Vec<&str> = Vec::new();
-    let mut rest = lower.as_str();
-    while let Some(after_open) = rest.strip_prefix('<') {
-        let Some(end) = after_open.find('>') else {
-            break;
-        };
-        let token = &after_open[..end];
-        let canonical = match token {
-            "ctrl" | "control" | "primary" => "control",
-            other => other,
-        };
-        mods.push(canonical);
-        rest = &after_open[end + 1..];
-    }
-    mods.sort_unstable();
-    mods.dedup();
-    let mut out = String::new();
-    for m in mods {
-        out.push('<');
-        out.push_str(m);
-        out.push('>');
-    }
-    out.push_str(rest);
-    out
-}
-
-fn apply_gnome_specs(specs: &[ShortcutSpec]) -> Result<()> {
-    let exe = current_exe_command();
-    let existing_paths = read_gnome_custom_paths()?;
-
-    let preserved: Vec<String> = existing_paths
-        .into_iter()
-        .filter(|p| !p.starts_with(GNOME_CUSTOM_PATH_PREFIX))
-        .collect();
-
-    let foreign_bindings: Vec<(String, String)> = preserved
-        .iter()
-        .filter_map(|p| {
-            let binding = read_gnome_binding(p)?;
-            if binding.is_empty() {
-                None
-            } else {
-                Some((p.clone(), normalize_gtk_accel(&binding)))
-            }
-        })
-        .collect();
-
-    let mut managed_paths = Vec::with_capacity(specs.len());
-    for spec in specs {
-        let Some(wire_cmd) = spec.kind.to_command().to_wire() else {
-            continue;
-        };
-        let norm = normalize_gtk_accel(&spec.gtk_accel);
-        for (foreign_path, foreign_norm) in &foreign_bindings {
-            if foreign_norm == &norm {
-                eprintln!(
-                    "[media-overlay] warning: GNOME custom shortcut {foreign_path} also binds '{}' (may shadow '{}')",
-                    spec.gtk_accel, spec.action_unique
-                );
-            }
-        }
-
-        let path = format!("{GNOME_CUSTOM_PATH_PREFIX}{}/", spec.action_unique);
-        let schema = format!("{GNOME_CUSTOM_KEYBINDING_SCHEMA}:{path}");
-        let command = format!("{exe} {wire_cmd}");
-
-        for (key, value) in [
-            ("name", spec.action_friendly),
-            ("command", command.as_str()),
-            ("binding", spec.gtk_accel.as_str()),
-        ] {
-            let status = Command::new("gsettings")
-                .args(["set", &schema, key, value])
-                .status()
-                .with_context(|| format!("failed to set {schema} {key}"))?;
-            if !status.success() {
-                anyhow::bail!("gsettings set {schema} {key} exited with {status}");
-            }
-        }
-        managed_paths.push(path);
-    }
-
-    let mut all_paths = preserved;
-    all_paths.extend(managed_paths);
-    write_gnome_custom_paths(&all_paths)?;
-    eprintln!(
-        "[media-overlay] registered {} GNOME global shortcuts via gsettings",
-        specs.len()
-    );
-    Ok(())
-}
-
-async fn run_gnome_shortcuts_loop(
-    initial_kb: ResolvedKeybindings,
-    reload_rx: Receiver<ResolvedKeybindings>,
-) -> Result<()> {
-    let specs = build_specs(&initial_kb);
-    apply_gnome_specs(&specs)?;
-
-    while let Ok(new_kb) = reload_rx.recv().await {
-        let specs = build_specs(&new_kb);
-        if let Err(err) = apply_gnome_specs(&specs) {
-            eprintln!("[media-overlay] failed to rebind GNOME global shortcuts: {err:#}");
-        }
-    }
-    Ok(())
-}
-
-pub fn unregister_gnome_shortcuts() {
-    if !is_gnome_shortcuts_available() {
-        return;
-    }
-    let Ok(paths) = read_gnome_custom_paths() else {
+    else {
         return;
     };
+    if !out.status.success() {
+        return;
+    }
+    let paths = parse_gsettings_str_list(&String::from_utf8_lossy(&out.stdout));
     let mut kept = Vec::new();
     let mut removed = Vec::new();
     for path in paths {
@@ -511,7 +421,10 @@ pub fn unregister_gnome_shortcuts() {
     if removed.is_empty() {
         return;
     }
-    let _ = write_gnome_custom_paths(&kept);
+    let val = format_gsettings_str_list(&kept);
+    let _ = Command::new("gsettings")
+        .args(["set", GNOME_MEDIA_KEYS_SCHEMA, "custom-keybindings", &val])
+        .status();
     for path in removed {
         let schema = format!("{GNOME_CUSTOM_KEYBINDING_SCHEMA}:{path}");
         for key in ["name", "command", "binding"] {
@@ -566,29 +479,71 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_and_formats_gsettings_string_lists() {
-        assert_eq!(parse_gsettings_str_list("@as []"), Vec::<String>::new());
-        assert_eq!(parse_gsettings_str_list("[]"), Vec::<String>::new());
-        assert_eq!(
-            parse_gsettings_str_list("['/a/custom0/', '/a/custom1/']"),
-            vec!["/a/custom0/".to_string(), "/a/custom1/".to_string()]
-        );
-        assert_eq!(format_gsettings_str_list(&[]), "@as []");
-        assert_eq!(
-            format_gsettings_str_list(&["/a/".into(), "/b/".into()]),
-            "['/a/', '/b/']"
-        );
+    fn detects_keyboard_from_sysfs_capabilities() {
+        let kb_ev = "120003";
+        let kb_key = "10000000000000 0 ffffffffffffff0f ffffffffffffffff ffffffffffffffff fffffffffffffffe";
+        assert!(is_keyboard_caps(kb_ev, kb_key));
+
+        let power_ev = "3";
+        let power_key = "8000 10000000000000 0";
+        assert!(!is_keyboard_caps(power_ev, power_key));
+
+        let pointer_ev = "f";
+        let pointer_key = "ff0000 0 0 0 0";
+        assert!(!is_keyboard_caps(pointer_ev, pointer_key));
     }
 
     #[test]
-    fn normalizes_gtk_accelerators_independent_of_modifier_order() {
+    fn matches_press_repeat_and_left_right_modifiers() {
+        let specs = vec![
+            ShortcutSpec {
+                code: 50, // M
+                mods: MOD_ALT,
+                kind: ShortcutKind::ToggleOverlay,
+                allow_repeat: false,
+            },
+            ShortcutSpec {
+                code: 47, // V
+                mods: MOD_ALT | MOD_SHIFT,
+                kind: ShortcutKind::VolumeDown,
+                allow_repeat: true,
+            },
+        ];
+
+        let mut mods = ModState::default();
+        // Press both LeftAlt and RightAlt, release RightAlt -> Alt still active.
+        assert_eq!(match_shortcut(&specs, &mut mods, KEY_LEFTALT_U16, 1), None);
+        assert_eq!(match_shortcut(&specs, &mut mods, KEY_RIGHTALT, 1), None);
+        assert_eq!(match_shortcut(&specs, &mut mods, KEY_RIGHTALT, 0), None);
         assert_eq!(
-            normalize_gtk_accel("<Shift><Alt>n"),
-            normalize_gtk_accel("<Alt><Shift>N")
+            match_shortcut(&specs, &mut mods, 50, 1),
+            Some(ShortcutKind::ToggleOverlay)
+        );
+        // Repeat ignored for non-repeatable toggle.
+        assert_eq!(match_shortcut(&specs, &mut mods, 50, 2), None);
+
+        // Add Shift -> Alt+Shift+V fires on press and repeat.
+        assert_eq!(match_shortcut(&specs, &mut mods, KEY_LEFTSHIFT, 1), None);
+        assert_eq!(
+            match_shortcut(&specs, &mut mods, 47, 1),
+            Some(ShortcutKind::VolumeDown)
         );
         assert_eq!(
-            normalize_gtk_accel("<Ctrl><Alt>p"),
-            normalize_gtk_accel("<Control><Alt>p")
+            match_shortcut(&specs, &mut mods, 47, 2),
+            Some(ShortcutKind::VolumeDown)
         );
+        // Release Alt -> no match.
+        assert_eq!(match_shortcut(&specs, &mut mods, KEY_LEFTALT_U16, 0), None);
+        assert_eq!(match_shortcut(&specs, &mut mods, 47, 1), None);
+    }
+
+    #[test]
+    fn decodes_input_event_payload() {
+        let mut buf = [0u8; INPUT_EVENT_SIZE];
+        let off = 2 * std::mem::size_of::<isize>();
+        buf[off..off + 2].copy_from_slice(&EV_KEY.to_ne_bytes());
+        buf[off + 2..off + 4].copy_from_slice(&50u16.to_ne_bytes());
+        buf[off + 4..off + 8].copy_from_slice(&1i32.to_ne_bytes());
+        assert_eq!(decode_input_event(&buf), (EV_KEY, 50, 1));
     }
 }

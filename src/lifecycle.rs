@@ -51,19 +51,13 @@ fn is_kde_session() -> bool {
     }
 }
 
-fn systemd_unit_content(exe_str: &str, kde: bool) -> String {
-    let (after_extra, wants_line) = if kde {
-        (" plasma-kglobalaccel.service", "Wants=plasma-kglobalaccel.service\n")
-    } else {
-        ("", "")
-    };
+fn systemd_unit_content(exe_str: &str) -> String {
     format!(
         "[Unit]\n\
          Description=GPUI Media Input Selector Overlay Daemon\n\
          Documentation=https://github.com/DavidTelenko/media-overlay\n\
          PartOf=graphical-session.target\n\
-         After=graphical-session.target pipewire-pulse.service{after_extra}\n\
-         {wants_line}\n\
+         After=graphical-session.target pipewire-pulse.service\n\n\
          [Service]\n\
          Type=simple\n\
          ExecStart={exe_str} daemon\n\
@@ -268,7 +262,7 @@ pub fn run_setup() -> Result<()> {
     if let Some(parent) = unit_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let unit_content = systemd_unit_content(&exe_str, is_kde_session());
+    let unit_content = systemd_unit_content(&exe_str);
     // Remove symlink if a previous symlink existed so we write a clean unit file.
     if unit_path.symlink_metadata().is_ok() {
         let _ = std::fs::remove_file(&unit_path);
@@ -276,6 +270,10 @@ pub fn run_setup() -> Result<()> {
     std::fs::write(&unit_path, unit_content)
         .with_context(|| format!("failed to write {}", unit_path.display()))?;
     println!("==> Installed systemd user unit at {}", unit_path.display());
+
+    // Remove any legacy DE-managed shortcuts so evdev is the sole global shortcut handler.
+    unregister_kglobalaccel();
+    crate::shortcuts::unregister_gnome_shortcuts();
 
     install_kwin_rules();
 
@@ -352,13 +350,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn systemd_unit_omits_kde_service_on_non_kde() {
-        let gnome_unit = systemd_unit_content("/usr/bin/media-overlay", false);
-        assert!(!gnome_unit.contains("plasma-kglobalaccel.service"));
-        assert!(gnome_unit.contains("ExecStart=/usr/bin/media-overlay daemon"));
-
-        let kde_unit = systemd_unit_content("/usr/bin/media-overlay", true);
-        assert!(kde_unit.contains("Wants=plasma-kglobalaccel.service"));
-        assert!(kde_unit.contains("After=graphical-session.target pipewire-pulse.service plasma-kglobalaccel.service"));
+    fn systemd_unit_is_desktop_environment_independent() {
+        let unit = systemd_unit_content("/usr/bin/media-overlay");
+        assert!(!unit.contains("plasma-kglobalaccel.service"));
+        assert!(unit.contains("ExecStart=/usr/bin/media-overlay daemon"));
+        assert!(unit.contains("After=graphical-session.target pipewire-pulse.service"));
     }
 }

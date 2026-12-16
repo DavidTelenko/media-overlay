@@ -25,6 +25,8 @@ fn print_usage() {
            seek-backward  Seek backward on the saved media source\n  \
            volume-up      Increase volume of the saved media source\n  \
            volume-down    Decrease volume of the saved media source\n  \
+           next-source    Switch to the next active media source\n  \
+           prev-source    Switch to the previous active media source\n  \
            reload         Reload config.toml live\n  \
            setup          Install systemd user daemon, autoload, and KWin rules\n  \
            uninstall      Completely remove daemon, shortcuts, KWin rules, and binary\n  \

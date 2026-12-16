@@ -11,6 +11,8 @@ GLOBAL_ACTIONS=(
   seek-backward
   volume-up
   volume-down
+  next-source
+  previous-source
   toggle-overlay
 )
 

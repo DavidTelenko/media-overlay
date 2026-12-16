@@ -4,3 +4,4 @@
 - [x] fix: make sure that when I press the keybind there is no printable effect in any input buffer.
 - [x] chore: organize scripts in a directory.
 - [x] fix: revert evdev to native per-DE global shortcuts (KDE KGlobalAccel / GNOME gsettings) with embedded per-DE setup scripts.
+- [x] feat: add alt+> and alt+< to iterate over current sources without opening menu with alt+m.

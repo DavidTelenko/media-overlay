@@ -33,6 +33,8 @@ actions!(
         SeekBackwardAction,
         VolumeUpAction,
         VolumeDownAction,
+        NextSourceAction,
+        PrevSourceAction,
         ReloadConfigAction,
     ]
 );
@@ -119,6 +121,31 @@ impl DaemonState {
             self.saved_source = Some(SavedSource::from(&item));
         }
     }
+
+    fn cycle_source(&mut self, forward: bool) -> Option<usize> {
+        let next_idx = cycle_source_index(&self.items, self.saved_source.as_ref(), forward)?;
+        let id = self.items[next_idx].id.clone();
+        self.select_by_id(&id);
+        Some(next_idx)
+    }
+}
+
+fn cycle_source_index(
+    items: &[MediaInput],
+    saved_source: Option<&SavedSource>,
+    forward: bool,
+) -> Option<usize> {
+    let len = items.len();
+    if len == 0 {
+        return None;
+    }
+    let next_idx = match saved_source.and_then(|s| items.iter().position(|i| s.matches(i))) {
+        Some(idx) if forward => (idx + 1) % len,
+        Some(idx) => (idx + len - 1) % len,
+        None if forward => 0,
+        None => len - 1,
+    };
+    Some(next_idx)
 }
 
 pub struct MediaOverlayView {
@@ -447,6 +474,12 @@ impl Render for MediaOverlayView {
             }))
             .on_action(cx.listener(|_, _: &VolumeDownAction, _, cx| {
                 handle_command(DaemonCommand::VolumeDown, cx);
+            }))
+            .on_action(cx.listener(|_, _: &NextSourceAction, _, cx| {
+                handle_command(DaemonCommand::NextSource, cx);
+            }))
+            .on_action(cx.listener(|_, _: &PrevSourceAction, _, cx| {
+                handle_command(DaemonCommand::PrevSource, cx);
             }))
             .on_action(cx.listener(|_, _: &ReloadConfigAction, _, cx| {
                 handle_command(DaemonCommand::ReloadConfig, cx);
@@ -786,6 +819,8 @@ fn handle_command(cmd: DaemonCommand, cx: &mut App) {
             let step = cx.global::<DaemonState>().config.volume_step;
             handle_volume(-step, cx);
         }
+        DaemonCommand::NextSource => handle_cycle_source(true, cx),
+        DaemonCommand::PrevSource => handle_cycle_source(false, cx),
         DaemonCommand::BenchOpen(reply_tx) => {
             let _ = close_popup_window(cx);
             let t0 = Instant::now();
@@ -853,6 +888,25 @@ fn handle_volume(delta: i32, cx: &mut App) {
         }
 }
 
+fn handle_cycle_source(forward: bool, cx: &mut App) {
+    let items = media::discover_media();
+    let new_idx = {
+        let st = cx.global_mut::<DaemonState>();
+        st.items = items;
+        st.last_refresh = Instant::now();
+        st.cycle_source(forward)
+    };
+
+    if let Some(handle) = cx.global::<DaemonState>().popup {
+        let _ = handle.update(cx, |view, _window, cx| {
+            if let Some(idx) = new_idx {
+                view.cursor = idx;
+            }
+            cx.notify();
+        });
+    }
+}
+
 fn resolve_saved_source(cx: &mut App) -> Option<SavedSource> {
     let st = cx.global_mut::<DaemonState>();
     if st.saved_source.is_none() {
@@ -877,6 +931,8 @@ fn bind_overlay_keys(cx: &mut App, kb: &ResolvedKeybindings) {
         KeyBinding::new(&kb.seek_backward.gpui_key, SeekBackwardAction, Some("MediaOverlay")),
         KeyBinding::new(&kb.volume_up.gpui_key, VolumeUpAction, Some("MediaOverlay")),
         KeyBinding::new(&kb.volume_down.gpui_key, VolumeDownAction, Some("MediaOverlay")),
+        KeyBinding::new(&kb.next_source.gpui_key, NextSourceAction, Some("MediaOverlay")),
+        KeyBinding::new(&kb.previous_source.gpui_key, PrevSourceAction, Some("MediaOverlay")),
         KeyBinding::new(&kb.reload_config.gpui_key, ReloadConfigAction, Some("MediaOverlay")),
         KeyBinding::new("escape", HideOverlayAction, Some("MediaOverlay")),
         KeyBinding::new(&kb.toggle_overlay.gpui_key, HideOverlayAction, Some("MediaOverlay")),
@@ -923,4 +979,74 @@ pub fn run_prewarmed_gpui_daemon(
         })
         .detach();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mock_input(id: &str, app_key: &str, bus: &str) -> MediaInput {
+        MediaInput {
+            id: id.into(),
+            app_key: app_key.into(),
+            app_name: app_key.into(),
+            title: id.into(),
+            artist: String::new(),
+            status: PlaybackStatus::Playing,
+            volume: 100,
+            muted: false,
+            sink_input_id: None,
+            mpris_bus: Some(bus.into()),
+            position_us: None,
+            length_us: None,
+            icon_path: None,
+            icon_glyph: "♪".into(),
+        }
+    }
+
+    #[test]
+    fn cycle_source_index_handles_empty_and_single() {
+        assert_eq!(cycle_source_index(&[], None, true), None);
+        assert_eq!(cycle_source_index(&[], None, false), None);
+
+        let one = vec![mock_input("mpris:a", "spotify", "org.mpris.MediaPlayer2.spotify")];
+        let saved = SavedSource::from(&one[0]);
+        assert_eq!(cycle_source_index(&one, Some(&saved), true), Some(0));
+        assert_eq!(cycle_source_index(&one, Some(&saved), false), Some(0));
+    }
+
+    #[test]
+    fn cycle_source_index_wraps_forward_and_backward() {
+        let items = vec![
+            mock_input("mpris:a", "spotify", "org.mpris.MediaPlayer2.spotify"),
+            mock_input("mpris:b", "browser", "org.mpris.MediaPlayer2.chromium"),
+            mock_input("mpris:c", "mpv", "org.mpris.MediaPlayer2.mpv"),
+        ];
+
+        // No saved source: forward picks first, backward picks last.
+        assert_eq!(cycle_source_index(&items, None, true), Some(0));
+        assert_eq!(cycle_source_index(&items, None, false), Some(2));
+
+        // Forward cycling wraps around 0 -> 1 -> 2 -> 0.
+        let s0 = SavedSource::from(&items[0]);
+        let s1 = SavedSource::from(&items[1]);
+        let s2 = SavedSource::from(&items[2]);
+        assert_eq!(cycle_source_index(&items, Some(&s0), true), Some(1));
+        assert_eq!(cycle_source_index(&items, Some(&s1), true), Some(2));
+        assert_eq!(cycle_source_index(&items, Some(&s2), true), Some(0));
+
+        // Backward cycling wraps around 0 -> 2 -> 1 -> 0.
+        assert_eq!(cycle_source_index(&items, Some(&s0), false), Some(2));
+        assert_eq!(cycle_source_index(&items, Some(&s2), false), Some(1));
+        assert_eq!(cycle_source_index(&items, Some(&s1), false), Some(0));
+
+        // Stale saved source (no longer in items): forward -> 0, backward -> last.
+        let stale = SavedSource::from(&mock_input(
+            "mpris:gone",
+            "vlc",
+            "org.mpris.MediaPlayer2.vlc",
+        ));
+        assert_eq!(cycle_source_index(&items, Some(&stale), true), Some(0));
+        assert_eq!(cycle_source_index(&items, Some(&stale), false), Some(2));
+    }
 }

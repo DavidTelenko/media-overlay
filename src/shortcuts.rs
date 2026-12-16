@@ -31,6 +31,8 @@ enum ShortcutKind {
     SeekBackward,
     VolumeUp,
     VolumeDown,
+    NextSource,
+    PrevSource,
     ToggleOverlay,
 }
 
@@ -44,6 +46,8 @@ impl ShortcutKind {
             Self::SeekBackward => DaemonCommand::SeekBackward,
             Self::VolumeUp => DaemonCommand::VolumeUp,
             Self::VolumeDown => DaemonCommand::VolumeDown,
+            Self::NextSource => DaemonCommand::NextSource,
+            Self::PrevSource => DaemonCommand::PrevSource,
             Self::ToggleOverlay => DaemonCommand::ToggleOverlay,
         }
     }
@@ -116,6 +120,22 @@ fn build_specs(kb: &ResolvedKeybindings) -> Vec<ShortcutSpec> {
             gtk_accel: kb.volume_down.gtk_accel.clone(),
             kind: ShortcutKind::VolumeDown,
             allow_repeat: true,
+        },
+        ShortcutSpec {
+            action_unique: "next-source",
+            action_friendly: "Select Next Media Source",
+            key: kb.next_source.qt_key,
+            gtk_accel: kb.next_source.gtk_accel.clone(),
+            kind: ShortcutKind::NextSource,
+            allow_repeat: false,
+        },
+        ShortcutSpec {
+            action_unique: "previous-source",
+            action_friendly: "Select Previous Media Source",
+            key: kb.previous_source.qt_key,
+            gtk_accel: kb.previous_source.gtk_accel.clone(),
+            kind: ShortcutKind::PrevSource,
+            allow_repeat: false,
         },
         ShortcutSpec {
             action_unique: "toggle-overlay",
@@ -577,5 +597,38 @@ mod tests {
             normalize_gtk_accel("<Ctrl><Alt>p"),
             normalize_gtk_accel("<Control><Alt>p")
         );
+    }
+
+    #[test]
+    fn build_specs_includes_source_cycling_shortcuts() {
+        let kb = ResolvedKeybindings {
+            toggle_overlay: crate::config::parse_keybinding("Alt+M").unwrap(),
+            play_pause: crate::config::parse_keybinding("Alt+P").unwrap(),
+            next: crate::config::parse_keybinding("Alt+N").unwrap(),
+            previous: crate::config::parse_keybinding("Alt+Shift+N").unwrap(),
+            seek_forward: crate::config::parse_keybinding("Alt+.").unwrap(),
+            seek_backward: crate::config::parse_keybinding("Alt+,").unwrap(),
+            volume_up: crate::config::parse_keybinding("Alt+V").unwrap(),
+            volume_down: crate::config::parse_keybinding("Alt+Shift+V").unwrap(),
+            next_source: crate::config::parse_keybinding("Alt+>").unwrap(),
+            previous_source: crate::config::parse_keybinding("Alt+<").unwrap(),
+            reload_config: crate::config::parse_keybinding("Alt+R").unwrap(),
+        };
+        let specs = build_specs(&kb);
+        let next_src = specs
+            .iter()
+            .find(|s| s.action_unique == "next-source")
+            .expect("next-source spec");
+        assert_eq!(next_src.key, 0x0800_0000 | 0x3E);
+        assert_eq!(next_src.gtk_accel, "<Alt>greater");
+        assert!(!next_src.allow_repeat);
+
+        let prev_src = specs
+            .iter()
+            .find(|s| s.action_unique == "previous-source")
+            .expect("previous-source spec");
+        assert_eq!(prev_src.key, 0x0800_0000 | 0x3C);
+        assert_eq!(prev_src.gtk_accel, "<Alt>less");
+        assert!(!prev_src.allow_repeat);
     }
 }

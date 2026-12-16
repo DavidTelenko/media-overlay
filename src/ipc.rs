@@ -19,6 +19,8 @@ pub enum DaemonCommand {
     SeekBackward,
     VolumeUp,
     VolumeDown,
+    NextSource,
+    PrevSource,
     ReloadConfig,
     Select(String),
     BenchOpen(std::sync::mpsc::Sender<u64>),
@@ -37,6 +39,8 @@ impl DaemonCommand {
             Self::SeekBackward => Some("seek-backward".into()),
             Self::VolumeUp => Some("volume-up".into()),
             Self::VolumeDown => Some("volume-down".into()),
+            Self::NextSource => Some("next-source".into()),
+            Self::PrevSource => Some("prev-source".into()),
             Self::ReloadConfig => Some("reload".into()),
             Self::Select(id) => Some(format!("select:{id}")),
             Self::BenchOpen(_) => None,
@@ -59,6 +63,8 @@ impl DaemonCommand {
             "seek-backward" | "backward" => Some(Self::SeekBackward),
             "volume-up" | "vol-up" => Some(Self::VolumeUp),
             "volume-down" | "vol-down" => Some(Self::VolumeDown),
+            "next-source" => Some(Self::NextSource),
+            "prev-source" | "previous-source" => Some(Self::PrevSource),
             "reload" | "reload-config" => Some(Self::ReloadConfig),
             _ => None,
         }
@@ -151,4 +157,27 @@ pub fn spawn_daemon_ipc_server(tx: Sender<DaemonCommand>) -> Result<()> {
         })?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_cycling_commands_roundtrip_over_wire() {
+        assert_eq!(DaemonCommand::NextSource.to_wire().as_deref(), Some("next-source"));
+        assert_eq!(DaemonCommand::PrevSource.to_wire().as_deref(), Some("prev-source"));
+        assert!(matches!(
+            DaemonCommand::from_wire("next-source"),
+            Some(DaemonCommand::NextSource)
+        ));
+        assert!(matches!(
+            DaemonCommand::from_wire("prev-source"),
+            Some(DaemonCommand::PrevSource)
+        ));
+        assert!(matches!(
+            DaemonCommand::from_wire("previous-source"),
+            Some(DaemonCommand::PrevSource)
+        ));
+    }
 }

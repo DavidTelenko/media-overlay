@@ -21,6 +21,8 @@ seek_forward = "Alt+."
 seek_backward = "Alt+,"
 volume_up = "Alt+V"
 volume_down = "Alt+Shift+V"
+next_source = "Alt+>"
+previous_source = "Alt+<"
 
 # Overlay-only shortcut (active only while the overlay is open)
 reload_config = "Alt+R"
@@ -34,6 +36,8 @@ const GLOBAL_ACTIONS: &[&str] = &[
     "seek-backward",
     "volume-up",
     "volume-down",
+    "next-source",
+    "previous-source",
     "toggle-overlay",
 ];
 

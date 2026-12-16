@@ -88,6 +88,8 @@ pub struct ResolvedKeybindings {
     pub seek_backward: ParsedKey,
     pub volume_up: ParsedKey,
     pub volume_down: ParsedKey,
+    pub next_source: ParsedKey,
+    pub previous_source: ParsedKey,
     pub reload_config: ParsedKey,
 }
 
@@ -123,6 +125,8 @@ struct RawKeybindings {
     seek_backward: Option<String>,
     volume_up: Option<String>,
     volume_down: Option<String>,
+    next_source: Option<String>,
+    previous_source: Option<String>,
     reload_config: Option<String>,
 }
 
@@ -210,6 +214,8 @@ pub fn load_config() -> AppConfig {
         seek_backward: parse_or_default(raw.keybindings.seek_backward.as_deref(), "Alt+,"),
         volume_up: parse_or_default(raw.keybindings.volume_up.as_deref(), "Alt+V"),
         volume_down: parse_or_default(raw.keybindings.volume_down.as_deref(), "Alt+Shift+V"),
+        next_source: parse_or_default(raw.keybindings.next_source.as_deref(), "Alt+>"),
+        previous_source: parse_or_default(raw.keybindings.previous_source.as_deref(), "Alt+<"),
         reload_config: parse_or_default(raw.keybindings.reload_config.as_deref(), "Alt+R"),
     };
 
@@ -346,6 +352,8 @@ fn parse_key_token(token: &str) -> Result<(i32, String, String, String)> {
         "right" => Ok((0x0100_0014, "right".into(), "Right".into(), "Right".into())),
         "comma" | "," => Ok((0x2C, ",".into(), "comma".into(), ",".into())),
         "period" | "." => Ok((0x2E, ".".into(), "period".into(), ".".into())),
+        "less" | "<" => Ok((0x3C, "<".into(), "less".into(), "<".into())),
+        "greater" | ">" => Ok((0x3E, ">".into(), "greater".into(), ">".into())),
         "slash" | "/" => Ok((0x2F, "/".into(), "slash".into(), "/".into())),
         "minus" | "-" => Ok((0x2D, "-".into(), "minus".into(), "-".into())),
         "equal" | "=" => Ok((0x3D, "=".into(), "equal".into(), "=".into())),
@@ -383,6 +391,10 @@ mod tests {
             ),
             ("Alt+.", QT_ALT | 0x2E, "alt-.", "<Alt>period", "Alt+."),
             ("Alt+,", QT_ALT | 0x2C, "alt-,", "<Alt>comma", "Alt+,"),
+            ("Alt+>", QT_ALT | 0x3E, "alt->", "<Alt>greater", "Alt+>"),
+            ("Alt+<", QT_ALT | 0x3C, "alt-<", "<Alt>less", "Alt+<"),
+            ("Alt+greater", QT_ALT | 0x3E, "alt->", "<Alt>greater", "Alt+>"),
+            ("Alt+less", QT_ALT | 0x3C, "alt-<", "<Alt>less", "Alt+<"),
             (
                 "Ctrl+Super+F5",
                 QT_CTRL | QT_META | 0x0100_0034,

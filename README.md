@@ -26,6 +26,8 @@ Pick a media source once from the centered frameless popup — all subsequent pl
 | `Alt+,` | Seek backward 5s (supports key repeat) |
 | `Alt+V` | Increase volume of the selected input (+5%, supports key repeat) |
 | `Alt+Shift+V` | Decrease volume of the selected input (-5%, supports key repeat) |
+| `Alt+>` | Switch to the next active media source (without opening the overlay) |
+| `Alt+<` | Switch to the previous active media source (without opening the overlay) |
 
 ### Overlay-only (active while the popup is open)
 
@@ -98,6 +100,8 @@ seek_forward = "Alt+."
 seek_backward = "Alt+,"
 volume_up = "Alt+V"
 volume_down = "Alt+Shift+V"
+next_source = "Alt+>"
+previous_source = "Alt+<"
 reload_config = "Alt+R"
 
 # Optional per-color overrides (#RRGGBB or #RRGGBBAA):
@@ -119,6 +123,8 @@ media-overlay seek-forward  # +5s
 media-overlay seek-backward # -5s
 media-overlay volume-up     # +5% on saved input
 media-overlay volume-down   # -5% on saved input
+media-overlay next-source   # switch to next active source
+media-overlay prev-source   # switch to previous active source
 media-overlay reload        # reload config.toml live
 media-overlay bench 30      # run built-in latency benchmarks
 ```

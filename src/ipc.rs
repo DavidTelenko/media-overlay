@@ -136,17 +136,15 @@ pub fn spawn_daemon_ipc_server(tx: Sender<DaemonCommand>) -> Result<()> {
                         let _ = stream.flush();
                     } else if trimmed == "bench-open" {
                         let (reply_tx, reply_rx) = std::sync::mpsc::channel();
-                        if tx.send_blocking(DaemonCommand::BenchOpen(reply_tx)).is_ok() {
-                            if let Ok(micros) = reply_rx.recv_timeout(Duration::from_secs(2)) {
+                        if tx.send_blocking(DaemonCommand::BenchOpen(reply_tx)).is_ok()
+                            && let Ok(micros) = reply_rx.recv_timeout(Duration::from_secs(2)) {
                                 let _ = writeln!(stream, "{micros}");
                                 let _ = stream.flush();
                             }
-                        }
-                    } else if let Some(cmd) = DaemonCommand::from_wire(trimmed) {
-                        if tx.send_blocking(cmd).is_err() {
+                    } else if let Some(cmd) = DaemonCommand::from_wire(trimmed)
+                        && tx.send_blocking(cmd).is_err() {
                             return;
                         }
-                    }
                     line.clear();
                 }
             }

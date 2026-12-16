@@ -358,12 +358,12 @@ async fn run_evdev_loop(
 
     enum Event {
         Key(KeyEvent),
-        Reload(ResolvedKeybindings),
+        Reload(Box<ResolvedKeybindings>),
         Rescan,
     }
 
     let key_stream = key_rx.map(Event::Key);
-    let reload_stream = reload_rx.map(Event::Reload);
+    let reload_stream = reload_rx.map(|kb| Event::Reload(Box::new(kb)));
     let rescan_stream = async_io::Timer::interval(HOTPLUG_SCAN_INTERVAL).map(|_| Event::Rescan);
 
     let merged_kr = futures_lite::stream::or(key_stream, reload_stream);
@@ -373,11 +373,10 @@ async fn run_evdev_loop(
         match event {
             Event::Key(ev) => {
                 let mods = device_mods.entry(ev.device).or_default();
-                if let Some(kind) = match_shortcut(&specs, mods, ev.code, ev.value) {
-                    if tx.send(kind.to_command()).await.is_err() {
+                if let Some(kind) = match_shortcut(&specs, mods, ev.code, ev.value)
+                    && tx.send(kind.to_command()).await.is_err() {
                         break;
                     }
-                }
             }
             Event::Reload(new_kb) => {
                 specs = build_specs(&new_kb);

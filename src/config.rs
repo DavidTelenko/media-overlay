@@ -146,11 +146,10 @@ struct RawColors {
 }
 
 pub fn config_path() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        if !xdg.is_empty() {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+        && !xdg.is_empty() {
             return PathBuf::from(xdg).join("media-overlay/config.toml");
         }
-    }
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
     PathBuf::from(home).join(".config/media-overlay/config.toml")
 }
@@ -216,11 +215,10 @@ pub fn load_config() -> AppConfig {
 }
 
 fn apply_hex(opt: &Option<String>, target: &mut u32) {
-    if let Some(s) = opt {
-        if let Some(val) = parse_hex_rgba(s) {
+    if let Some(s) = opt
+        && let Some(val) = parse_hex_rgba(s) {
             *target = val;
         }
-    }
 }
 
 fn parse_hex_rgba(s: &str) -> Option<u32> {

@@ -24,13 +24,11 @@ fn main() {
         .iter()
         .map(|dir| Path::new(dir).join("libxkbcommon-x11.so.0"))
         .find(|p| p.exists())
-    {
-        if let Ok(out_dir) = std::env::var("OUT_DIR") {
+        && let Ok(out_dir) = std::env::var("OUT_DIR") {
             let link_path = Path::new(&out_dir).join("libxkbcommon-x11.so");
             let _ = std::fs::remove_file(&link_path);
             if symlink(sys_so0, &link_path).is_ok() {
                 println!("cargo:rustc-link-search=native={out_dir}");
             }
         }
-    }
 }

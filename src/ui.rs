@@ -837,13 +837,12 @@ fn handle_volume(delta: i32, cx: &mut App) {
         }
     };
 
-    if updated {
-        if let Some(handle) = cx.global::<DaemonState>().popup {
+    if updated
+        && let Some(handle) = cx.global::<DaemonState>().popup {
             let _ = handle.update(cx, |_view, _window, cx| {
                 cx.notify();
             });
         }
-    }
 }
 
 fn resolve_saved_source(cx: &mut App) -> Option<SavedSource> {

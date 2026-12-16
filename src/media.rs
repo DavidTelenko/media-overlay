@@ -84,22 +84,20 @@ impl From<&MediaInput> for SavedSource {
 
 impl SavedSource {
     pub fn matches(&self, item: &MediaInput) -> bool {
-        if let (Some(a), Some(b)) = (&self.mpris_bus, &item.mpris_bus) {
-            if a == b {
+        if let (Some(a), Some(b)) = (&self.mpris_bus, &item.mpris_bus)
+            && a == b {
                 return true;
             }
-        }
         if self.id == item.id {
             return true;
         }
         if !self.app_key.is_empty() && self.app_key == item.app_key {
             return true;
         }
-        if let (Some(a), Some(b)) = (self.sink_input_id, item.sink_input_id) {
-            if a == b {
+        if let (Some(a), Some(b)) = (self.sink_input_id, item.sink_input_id)
+            && a == b {
                 return true;
             }
-        }
         false
     }
 }
@@ -155,7 +153,7 @@ fn parse_volume_percent(vol_map: &HashMap<String, PactlChannelVolume>) -> u32 {
             count += 1;
         }
     }
-    if count > 0 { sum / count } else { 100 }
+    sum.checked_div(count).unwrap_or(100)
 }
 
 pub fn fetch_sink_inputs_raw() -> Vec<u32> {
@@ -278,27 +276,25 @@ fn fetch_mpris_entries() -> Vec<MprisEntry> {
             .get("Position")
             .and_then(|v| extract_i64(&Value::from(v.clone())));
 
-        if position_us.is_none() {
-            if let Ok(reply) = conn.call_method(
+        if position_us.is_none()
+            && let Ok(reply) = conn.call_method(
                 Some(bus_name.as_str()),
                 "/org/mpris/MediaPlayer2",
                 Some("org.freedesktop.DBus.Properties"),
                 "Get",
                 &("org.mpris.MediaPlayer2.Player", "Position"),
-            ) {
-                if let Ok(val) = reply.body().deserialize::<OwnedValue>() {
+            )
+                && let Ok(val) = reply.body().deserialize::<OwnedValue>() {
                     position_us = extract_i64(&Value::from(val));
                 }
-            }
-        }
 
         let mut title = String::new();
         let mut artist = String::new();
         let mut art_url = String::new();
         let mut length_us: Option<i64> = None;
 
-        if let Some(meta_val) = props.get("Metadata") {
-            if let Ok(meta_dict) = <HashMap<String, OwnedValue>>::try_from(meta_val.clone()) {
+        if let Some(meta_val) = props.get("Metadata")
+            && let Ok(meta_dict) = <HashMap<String, OwnedValue>>::try_from(meta_val.clone()) {
                 if let Some(t) = meta_dict
                     .get("xesam:title")
                     .and_then(|v| extract_str(&Value::from(v.clone())))
@@ -320,13 +316,10 @@ fn fetch_mpris_entries() -> Vec<MprisEntry> {
                 if let Some(len) = meta_dict
                     .get("mpris:length")
                     .and_then(|v| extract_i64(&Value::from(v.clone())))
-                {
-                    if len > 0 {
+                    && len > 0 {
                         length_us = Some(len);
                     }
-                }
             }
-        }
 
         let short = bus_name
             .strip_prefix("org.mpris.MediaPlayer2.")
@@ -700,9 +693,9 @@ pub fn discover_media() -> Vec<MediaInput> {
 
 /// Fast native D-Bus PlayPause (no subprocesses), falling back to sink-input mute toggle.
 pub fn toggle_playback_source(source: &SavedSource) -> Result<()> {
-    if let Some(bus_name) = &source.mpris_bus {
-        if let Some(conn) = dbus_conn() {
-            if conn
+    if let Some(bus_name) = &source.mpris_bus
+        && let Some(conn) = dbus_conn()
+            && conn
                 .call_method(
                     Some(bus_name.as_str()),
                     "/org/mpris/MediaPlayer2",
@@ -714,8 +707,6 @@ pub fn toggle_playback_source(source: &SavedSource) -> Result<()> {
             {
                 return Ok(());
             }
-        }
-    }
 
     if let Some(sink_id) = source.sink_input_id {
         Command::new("pactl")
@@ -728,8 +719,8 @@ pub fn toggle_playback_source(source: &SavedSource) -> Result<()> {
 
 /// Fast native D-Bus Next track.
 pub fn next_track_source(source: &SavedSource) -> Result<()> {
-    if let Some(bus_name) = &source.mpris_bus {
-        if let Some(conn) = dbus_conn() {
+    if let Some(bus_name) = &source.mpris_bus
+        && let Some(conn) = dbus_conn() {
             let _ = conn.call_method(
                 Some(bus_name.as_str()),
                 "/org/mpris/MediaPlayer2",
@@ -738,14 +729,13 @@ pub fn next_track_source(source: &SavedSource) -> Result<()> {
                 &(),
             );
         }
-    }
     Ok(())
 }
 
 /// Fast native D-Bus Previous track.
 pub fn prev_track_source(source: &SavedSource) -> Result<()> {
-    if let Some(bus_name) = &source.mpris_bus {
-        if let Some(conn) = dbus_conn() {
+    if let Some(bus_name) = &source.mpris_bus
+        && let Some(conn) = dbus_conn() {
             let _ = conn.call_method(
                 Some(bus_name.as_str()),
                 "/org/mpris/MediaPlayer2",
@@ -754,14 +744,13 @@ pub fn prev_track_source(source: &SavedSource) -> Result<()> {
                 &(),
             );
         }
-    }
     Ok(())
 }
 
 /// Fast native D-Bus relative Seek (offset in seconds, positive = forward, negative = backward).
 pub fn seek_source(source: &SavedSource, offset_secs: i64) -> Result<()> {
-    if let Some(bus_name) = &source.mpris_bus {
-        if let Some(conn) = dbus_conn() {
+    if let Some(bus_name) = &source.mpris_bus
+        && let Some(conn) = dbus_conn() {
             let offset_us: i64 = offset_secs.saturating_mul(1_000_000);
             let _ = conn.call_method(
                 Some(bus_name.as_str()),
@@ -771,7 +760,6 @@ pub fn seek_source(source: &SavedSource, offset_secs: i64) -> Result<()> {
                 &(offset_us,),
             );
         }
-    }
     Ok(())
 }
 
@@ -800,8 +788,8 @@ pub fn adjust_volume_source(source: &mut SavedSource, delta_percent: i32) -> Res
         }
     }
 
-    if let Some(bus_name) = &source.mpris_bus {
-        if let Some(conn) = dbus_conn() {
+    if let Some(bus_name) = &source.mpris_bus
+        && let Some(conn) = dbus_conn() {
             let vol_f64 = (target.min(100) as f64) / 100.0;
             let _ = conn.call_method(
                 Some(bus_name.as_str()),
@@ -815,7 +803,6 @@ pub fn adjust_volume_source(source: &mut SavedSource, delta_percent: i32) -> Res
                 ),
             );
         }
-    }
 
     Ok(target)
 }

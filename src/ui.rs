@@ -16,6 +16,9 @@ use crate::media::{self, MediaInput, PlaybackStatus, SavedSource};
 
 const OVERLAY_WIDTH: f32 = 490.0;
 const SINK_CACHE_TTL: Duration = Duration::from_secs(3);
+// Guard against GPUI 0.2.2's WaylandWindow::drop race where destroying a window before
+// the compositor's initial wp_fractional_scale_v1 event arrives panics in blade-graphics.
+const POPUP_MIN_LIFETIME: Duration = Duration::from_millis(250);
 
 actions!(
     media_overlay,
@@ -50,6 +53,7 @@ pub struct DaemonState {
     pub items: Vec<MediaInput>,
     pub saved_source: Option<SavedSource>,
     pub popup: Option<WindowHandle<MediaOverlayView>>,
+    pub popup_opened_at: Option<Instant>,
     pub last_refresh: Instant,
     pub toast: Option<(String, Instant)>,
 }
@@ -66,6 +70,7 @@ impl DaemonState {
             items,
             saved_source,
             popup: None,
+            popup_opened_at: None,
             last_refresh: Instant::now(),
             toast: None,
         }
@@ -582,7 +587,9 @@ fn open_popup_window(cx: &mut App) {
 
     match cx.open_window(opts, |_window, cx| cx.new(MediaOverlayView::new)) {
         Ok(handle) => {
-            cx.global_mut::<DaemonState>().popup = Some(handle);
+            let st = cx.global_mut::<DaemonState>();
+            st.popup = Some(handle);
+            st.popup_opened_at = Some(Instant::now());
             let _ = handle.update(cx, |view, window, _cx| {
                 window.focus(&view.focus_handle);
             });
@@ -636,14 +643,33 @@ fn spawn_live_progress_ticker(cx: &mut App) {
 }
 
 fn close_popup_window(cx: &mut App) -> bool {
-    let Some(handle) = cx.global_mut::<DaemonState>().popup.take() else {
+    let (handle, opened_at) = {
+        let st = cx.global_mut::<DaemonState>();
+        (st.popup.take(), st.popup_opened_at.take())
+    };
+    let Some(handle) = handle else {
         return false;
     };
-    handle
-        .update(cx, |_view, window, _cx| {
-            window.remove_window();
-        })
-        .is_ok()
+    let remaining = opened_at
+        .map(|t| POPUP_MIN_LIFETIME.saturating_sub(t.elapsed()))
+        .unwrap_or_default();
+    if remaining.is_zero() {
+        return handle
+            .update(cx, |_view, window, _cx| {
+                window.remove_window();
+            })
+            .is_ok();
+    }
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(remaining).await;
+        let _ = cx.update(|cx| {
+            let _ = handle.update(cx, |_view, window, _cx| {
+                window.remove_window();
+            });
+        });
+    })
+    .detach();
+    true
 }
 
 fn spawn_async_refresh(cx: &mut App) {
@@ -766,8 +792,14 @@ fn handle_command(cmd: DaemonCommand, cx: &mut App) {
             let t0 = Instant::now();
             open_popup_window(cx);
             let elapsed_us = t0.elapsed().as_micros() as u64;
-            let _ = close_popup_window(cx);
-            let _ = reply_tx.send(elapsed_us);
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(POPUP_MIN_LIFETIME).await;
+                let _ = cx.update(|cx| {
+                    let _ = close_popup_window(cx);
+                });
+                let _ = reply_tx.send(elapsed_us);
+            })
+            .detach();
         }
     }
 }

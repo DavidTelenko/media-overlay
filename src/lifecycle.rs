@@ -44,6 +44,37 @@ fn systemd_unit_path() -> PathBuf {
     home_dir().join(".config/systemd/user/media-overlay.service")
 }
 
+fn is_kde_session() -> bool {
+    match std::env::var("XDG_CURRENT_DESKTOP") {
+        Ok(desktop) if !desktop.trim().is_empty() => desktop.to_ascii_lowercase().contains("kde"),
+        _ => has_cmd("kwriteconfig6"),
+    }
+}
+
+fn systemd_unit_content(exe_str: &str, kde: bool) -> String {
+    let (after_extra, wants_line) = if kde {
+        (" plasma-kglobalaccel.service", "Wants=plasma-kglobalaccel.service\n")
+    } else {
+        ("", "")
+    };
+    format!(
+        "[Unit]\n\
+         Description=GPUI Media Input Selector Overlay Daemon\n\
+         Documentation=https://github.com/DavidTelenko/media-overlay\n\
+         PartOf=graphical-session.target\n\
+         After=graphical-session.target pipewire-pulse.service{after_extra}\n\
+         {wants_line}\n\
+         [Service]\n\
+         Type=simple\n\
+         ExecStart={exe_str} daemon\n\
+         Restart=on-failure\n\
+         RestartSec=2\n\
+         Environment=RUST_LOG=info\n\n\
+         [Install]\n\
+         WantedBy=graphical-session.target\n"
+    )
+}
+
 fn has_cmd(name: &str) -> bool {
     Command::new("sh")
         .args(["-c", &format!("command -v {name} >/dev/null 2>&1")])
@@ -99,7 +130,7 @@ fn write_kwin_rules_list(rules: &[String]) {
 }
 
 fn install_kwin_rules() {
-    if !has_cmd("kwriteconfig6") {
+    if !is_kde_session() || !has_cmd("kwriteconfig6") {
         return;
     }
 
@@ -237,22 +268,7 @@ pub fn run_setup() -> Result<()> {
     if let Some(parent) = unit_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let unit_content = format!(
-        "[Unit]\n\
-         Description=GPUI Media Input Selector Overlay Daemon\n\
-         Documentation=https://github.com/DavidTelenko/media-overlay\n\
-         PartOf=graphical-session.target\n\
-         After=graphical-session.target pipewire-pulse.service plasma-kglobalaccel.service\n\
-         Wants=plasma-kglobalaccel.service\n\n\
-         [Service]\n\
-         Type=simple\n\
-         ExecStart={exe_str} daemon\n\
-         Restart=on-failure\n\
-         RestartSec=2\n\
-         Environment=RUST_LOG=info\n\n\
-         [Install]\n\
-         WantedBy=graphical-session.target\n"
-    );
+    let unit_content = systemd_unit_content(&exe_str, is_kde_session());
     // Remove symlink if a previous symlink existed so we write a clean unit file.
     if unit_path.symlink_metadata().is_ok() {
         let _ = std::fs::remove_file(&unit_path);
@@ -293,8 +309,9 @@ pub fn run_uninstall() -> Result<()> {
         .args(["--user", "daemon-reload"])
         .status();
 
-    println!("==> Unregistering KDE global shortcuts...");
+    println!("==> Unregistering global shortcuts...");
     unregister_kglobalaccel();
+    crate::shortcuts::unregister_gnome_shortcuts();
 
     remove_kwin_rules();
 
@@ -328,4 +345,20 @@ pub fn run_uninstall() -> Result<()> {
 
     println!("==> media-overlay completely uninstalled.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn systemd_unit_omits_kde_service_on_non_kde() {
+        let gnome_unit = systemd_unit_content("/usr/bin/media-overlay", false);
+        assert!(!gnome_unit.contains("plasma-kglobalaccel.service"));
+        assert!(gnome_unit.contains("ExecStart=/usr/bin/media-overlay daemon"));
+
+        let kde_unit = systemd_unit_content("/usr/bin/media-overlay", true);
+        assert!(kde_unit.contains("Wants=plasma-kglobalaccel.service"));
+        assert!(kde_unit.contains("After=graphical-session.target pipewire-pulse.service plasma-kglobalaccel.service"));
+    }
 }

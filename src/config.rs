@@ -13,6 +13,7 @@ const QT_META: i32 = 0x1000_0000;
 pub struct ParsedKey {
     pub qt_key: i32,
     pub gpui_key: String,
+    pub gtk_accel: String,
     pub display: String,
 }
 
@@ -246,8 +247,9 @@ fn parse_or_default(spec: Option<&str>, default: &str) -> ParsedKey {
 pub fn parse_keybinding(spec: &str) -> Result<ParsedKey> {
     let mut qt_mods: i32 = 0;
     let mut gpui_parts: Vec<String> = Vec::new();
+    let mut gtk_mods = String::new();
     let mut display_parts: Vec<String> = Vec::new();
-    let mut main_key: Option<(i32, String, String)> = None;
+    let mut main_key: Option<(i32, String, String, String)> = None;
 
     for raw_part in spec.split('+') {
         let part = raw_part.trim();
@@ -258,31 +260,35 @@ pub fn parse_keybinding(spec: &str) -> Result<ParsedKey> {
             "alt" => {
                 qt_mods |= QT_ALT;
                 gpui_parts.push("alt".into());
+                gtk_mods.push_str("<Alt>");
                 display_parts.push("Alt".into());
             }
             "shift" => {
                 qt_mods |= QT_SHIFT;
                 gpui_parts.push("shift".into());
+                gtk_mods.push_str("<Shift>");
                 display_parts.push("Shift".into());
             }
             "ctrl" | "control" => {
                 qt_mods |= QT_CTRL;
                 gpui_parts.push("ctrl".into());
+                gtk_mods.push_str("<Control>");
                 display_parts.push("Ctrl".into());
             }
             "meta" | "super" | "win" | "cmd" => {
                 qt_mods |= QT_META;
                 gpui_parts.push("super".into());
+                gtk_mods.push_str("<Super>");
                 display_parts.push("Super".into());
             }
             key => {
-                let (qt_code, gpui_name, disp_name) = parse_key_token(key)?;
-                main_key = Some((qt_code, gpui_name, disp_name));
+                let (qt_code, gpui_name, gtk_name, disp_name) = parse_key_token(key)?;
+                main_key = Some((qt_code, gpui_name, gtk_name, disp_name));
             }
         }
     }
 
-    let Some((qt_code, gpui_name, disp_name)) = main_key else {
+    let Some((qt_code, gpui_name, gtk_name, disp_name)) = main_key else {
         bail!("missing main key in '{spec}'");
     };
 
@@ -292,45 +298,80 @@ pub fn parse_keybinding(spec: &str) -> Result<ParsedKey> {
     Ok(ParsedKey {
         qt_key: qt_mods | qt_code,
         gpui_key: gpui_parts.join("-"),
+        gtk_accel: format!("{gtk_mods}{gtk_name}"),
         display: display_parts.join("+"),
     })
 }
 
-fn parse_key_token(token: &str) -> Result<(i32, String, String)> {
+fn parse_key_token(token: &str) -> Result<(i32, String, String, String)> {
     if token.len() == 1 {
         let ch = token.chars().next().unwrap();
         if ch.is_ascii_alphabetic() {
             let upper = ch.to_ascii_uppercase();
             let lower = ch.to_ascii_lowercase();
-            return Ok((upper as i32, lower.to_string(), upper.to_string()));
+            return Ok((
+                upper as i32,
+                lower.to_string(),
+                lower.to_string(),
+                upper.to_string(),
+            ));
         }
         if ch.is_ascii_digit() {
-            return Ok((ch as i32, ch.to_string(), ch.to_string()));
+            let s = ch.to_string();
+            return Ok((ch as i32, s.clone(), s.clone(), s));
         }
     }
 
     match token {
-        "space" => Ok((0x20, "space".into(), "Space".into())),
-        "tab" => Ok((0x0100_0001, "tab".into(), "Tab".into())),
-        "return" | "enter" => Ok((0x0100_0004, "enter".into(), "Enter".into())),
-        "escape" | "esc" => Ok((0x0100_0000, "escape".into(), "Esc".into())),
-        "up" => Ok((0x0100_0013, "up".into(), "Up".into())),
-        "down" => Ok((0x0100_0015, "down".into(), "Down".into())),
-        "left" => Ok((0x0100_0012, "left".into(), "Left".into())),
-        "right" => Ok((0x0100_0014, "right".into(), "Right".into())),
-        "comma" | "," => Ok((0x2C, ",".into(), ",".into())),
-        "period" | "." => Ok((0x2E, ".".into(), ".".into())),
-        "slash" | "/" => Ok((0x2F, "/".into(), "/".into())),
-        "minus" | "-" => Ok((0x2D, "-".into(), "-".into())),
-        "equal" | "=" => Ok((0x3D, "=".into(), "=".into())),
+        "space" => Ok((0x20, "space".into(), "space".into(), "Space".into())),
+        "tab" => Ok((0x0100_0001, "tab".into(), "Tab".into(), "Tab".into())),
+        "return" | "enter" => Ok((0x0100_0004, "enter".into(), "Return".into(), "Enter".into())),
+        "escape" | "esc" => Ok((0x0100_0000, "escape".into(), "Escape".into(), "Esc".into())),
+        "up" => Ok((0x0100_0013, "up".into(), "Up".into(), "Up".into())),
+        "down" => Ok((0x0100_0015, "down".into(), "Down".into(), "Down".into())),
+        "left" => Ok((0x0100_0012, "left".into(), "Left".into(), "Left".into())),
+        "right" => Ok((0x0100_0014, "right".into(), "Right".into(), "Right".into())),
+        "comma" | "," => Ok((0x2C, ",".into(), "comma".into(), ",".into())),
+        "period" | "." => Ok((0x2E, ".".into(), "period".into(), ".".into())),
+        "slash" | "/" => Ok((0x2F, "/".into(), "slash".into(), "/".into())),
+        "minus" | "-" => Ok((0x2D, "-".into(), "minus".into(), "-".into())),
+        "equal" | "=" => Ok((0x3D, "=".into(), "equal".into(), "=".into())),
         f if f.starts_with('f') => {
             if let Ok(num) = f[1..].parse::<i32>() {
                 if (1..=12).contains(&num) {
-                    return Ok((0x0100_002f + num, format!("f{num}"), format!("F{num}")));
+                    return Ok((
+                        0x0100_002f + num,
+                        format!("f{num}"),
+                        format!("F{num}"),
+                        format!("F{num}"),
+                    ));
                 }
             }
             bail!("unsupported key '{token}'")
         }
         _ => bail!("unsupported key '{token}'"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_default_keybindings_for_qt_gpui_and_gtk() {
+        let cases = [
+            ("Alt+M", "alt-m", "<Alt>m", "Alt+M"),
+            ("Alt+Shift+N", "alt-shift-n", "<Alt><Shift>n", "Alt+Shift+N"),
+            ("Alt+.", "alt-.", "<Alt>period", "Alt+."),
+            ("Alt+,", "alt-,", "<Alt>comma", "Alt+,"),
+            ("Ctrl+Super+F5", "ctrl-super-f5", "<Control><Super>F5", "Ctrl+Super+F5"),
+        ];
+
+        for (spec, gpui, gtk, disp) in cases {
+            let parsed = parse_keybinding(spec).expect("valid keybinding");
+            assert_eq!(parsed.gpui_key, gpui, "gpui for {spec}");
+            assert_eq!(parsed.gtk_accel, gtk, "gtk for {spec}");
+            assert_eq!(parsed.display, disp, "display for {spec}");
+        }
     }
 }

@@ -18,6 +18,16 @@ if command -v qdbus6 >/dev/null 2>&1; then
   done
 fi
 
+if command -v gsettings >/dev/null 2>&1 && gsettings list-keys org.gnome.settings-daemon.plugins.media-keys >/dev/null 2>&1; then
+  CURRENT_KB="$(gsettings get org.gnome.settings-daemon.plugins.media-keys custom-keybindings 2>/dev/null || echo '@as []')"
+  KEPT_KB="$(echo "$CURRENT_KB" | grep -oE "'[^']+'" | grep -v '/media-overlay-' | paste -sd ', ' - || true)"
+  if [[ -n "$KEPT_KB" ]]; then
+    gsettings set org.gnome.settings-daemon.plugins.media-keys custom-keybindings "[$KEPT_KB]" 2>/dev/null || true
+  else
+    gsettings set org.gnome.settings-daemon.plugins.media-keys custom-keybindings "@as []" 2>/dev/null || true
+  fi
+fi
+
 if command -v kwriteconfig6 >/dev/null 2>&1; then
   CURRENT_RULES="$(kreadconfig6 --file kwinrulesrc --group General --key rules || true)"
   NEW_RULES="$(echo "$CURRENT_RULES" | tr ',' '\n' | grep -vxE 'media-overlay-popup|media-overlay-keeper' | paste -sd ',' - || true)"

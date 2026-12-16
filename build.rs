@@ -3,11 +3,28 @@ use std::path::Path;
 
 fn main() {
     // gpui's xkbcommon crate links `-lxkbcommon-x11` even on Wayland-only builds.
-    // On Ubuntu/Debian systems that have the runtime `.so.0` without the `-dev` `.so` symlink,
-    // provide a local linker symlink in OUT_DIR so builds succeed without extra system packages.
-    let sys_so = Path::new("/usr/lib/x86_64-linux-gnu/libxkbcommon-x11.so");
-    let sys_so0 = Path::new("/usr/lib/x86_64-linux-gnu/libxkbcommon-x11.so.0");
-    if !sys_so.exists() && sys_so0.exists() {
+    // On systems (Ubuntu/Debian, Fedora/RHEL, Arch, etc.) that ship the runtime `.so.0`
+    // without the `-dev`/`-devel` `.so` symlink, provide a local linker symlink in OUT_DIR
+    // so builds succeed without extra system packages.
+    let lib_dirs = [
+        "/usr/lib64",
+        "/usr/lib/x86_64-linux-gnu",
+        "/usr/lib",
+        "/usr/lib/aarch64-linux-gnu",
+    ];
+
+    if lib_dirs
+        .iter()
+        .any(|dir| Path::new(dir).join("libxkbcommon-x11.so").exists())
+    {
+        return;
+    }
+
+    if let Some(sys_so0) = lib_dirs
+        .iter()
+        .map(|dir| Path::new(dir).join("libxkbcommon-x11.so.0"))
+        .find(|p| p.exists())
+    {
         if let Ok(out_dir) = std::env::var("OUT_DIR") {
             let link_path = Path::new(&out_dir).join("libxkbcommon-x11.so");
             let _ = std::fs::remove_file(&link_path);

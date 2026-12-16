@@ -311,6 +311,27 @@ pub fn parse_keybinding(spec: &str) -> Result<ParsedKey> {
         bail!("missing main key in '{spec}'");
     };
 
+    // On XKB/Qt/GTK/GPUI, Shift is consumed for shifted punctuation (Shift+. -> '>', Shift+, -> '<').
+    let (qt_code, gpui_name, gtk_name) = if (qt_mods & QT_SHIFT) != 0 {
+        match qt_code {
+            0x2E => {
+                qt_mods &= !QT_SHIFT;
+                gpui_parts.retain(|p| p != "shift");
+                gtk_mods = gtk_mods.replace("<Shift>", "");
+                (0x3E, ">".into(), "greater".into())
+            }
+            0x2C => {
+                qt_mods &= !QT_SHIFT;
+                gpui_parts.retain(|p| p != "shift");
+                gtk_mods = gtk_mods.replace("<Shift>", "");
+                (0x3C, "<".into(), "less".into())
+            }
+            _ => (qt_code, gpui_name, gtk_name),
+        }
+    } else {
+        (qt_code, gpui_name, gtk_name)
+    };
+
     gpui_parts.push(gpui_name);
     display_parts.push(disp_name);
 
@@ -391,16 +412,16 @@ mod tests {
             ("Alt+,", QT_ALT | 0x2C, "alt-,", "<Alt>comma", "Alt+,"),
             (
                 "Alt+Shift+.",
-                QT_ALT | QT_SHIFT | 0x2E,
-                "alt-shift-.",
-                "<Alt><Shift>period",
+                QT_ALT | 0x3E,
+                "alt->",
+                "<Alt>greater",
                 "Alt+Shift+.",
             ),
             (
                 "Alt+Shift+,",
-                QT_ALT | QT_SHIFT | 0x2C,
-                "alt-shift-,",
-                "<Alt><Shift>comma",
+                QT_ALT | 0x3C,
+                "alt-<",
+                "<Alt>less",
                 "Alt+Shift+,",
             ),
             (

@@ -610,8 +610,8 @@ mod tests {
             seek_backward: crate::config::parse_keybinding("Alt+,").unwrap(),
             volume_up: crate::config::parse_keybinding("Alt+V").unwrap(),
             volume_down: crate::config::parse_keybinding("Alt+Shift+V").unwrap(),
-            next_source: crate::config::parse_keybinding("Alt+>").unwrap(),
-            previous_source: crate::config::parse_keybinding("Alt+<").unwrap(),
+            next_source: crate::config::parse_keybinding("Alt+Shift+.").unwrap(),
+            previous_source: crate::config::parse_keybinding("Alt+Shift+,").unwrap(),
             reload_config: crate::config::parse_keybinding("Alt+R").unwrap(),
         };
         let specs = build_specs(&kb);
@@ -619,16 +619,16 @@ mod tests {
             .iter()
             .find(|s| s.action_unique == "next-source")
             .expect("next-source spec");
-        assert_eq!(next_src.key, 0x0800_0000 | 0x3E);
-        assert_eq!(next_src.gtk_accel, "<Alt>greater");
+        assert_eq!(next_src.key, 0x0800_0000 | 0x0200_0000 | 0x2E);
+        assert_eq!(next_src.gtk_accel, "<Alt><Shift>period");
         assert!(!next_src.allow_repeat);
 
         let prev_src = specs
             .iter()
             .find(|s| s.action_unique == "previous-source")
             .expect("previous-source spec");
-        assert_eq!(prev_src.key, 0x0800_0000 | 0x3C);
-        assert_eq!(prev_src.gtk_accel, "<Alt>less");
+        assert_eq!(prev_src.key, 0x0800_0000 | 0x0200_0000 | 0x2C);
+        assert_eq!(prev_src.gtk_accel, "<Alt><Shift>comma");
         assert!(!prev_src.allow_repeat);
     }
 }

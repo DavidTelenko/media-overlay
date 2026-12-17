@@ -1,5 +1,6 @@
 # HISTORY
 
+- [x] feat: ensure that app does not show up on the gnome bar and instead shows up in the tray with correct icon (there should be .desktop file generation or something like this). (SNI tray via ksni + hidden .desktop entry written by `setup`; GNOME needs the AppIndicator extension.)
 - [x] fix: in telegram and chrome the overlay shows two audio sources (Telegramdesktop track and Telegram Playback Stream or Chrome and Chrome Playback). When I select Playback Stream and pause it instead of pausing it mutes application. We don't need those streams.
 - [x] fix: when I set a volume and then use +5 bind it resets the volume level to whatever is set in the app (e.g spotify). Use native MPRIS volume control where possible.
 - [x] fix: make sure that when I press the keybind there is no printable effect in any input buffer.

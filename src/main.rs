@@ -5,6 +5,7 @@ mod ipc;
 mod lifecycle;
 mod media;
 mod shortcuts;
+mod tray;
 mod ui;
 
 use anyhow::Result;
@@ -123,6 +124,7 @@ fn run_daemon() -> Result<()> {
     let (reload_tx, reload_rx) = async_channel::unbounded::<config::ResolvedKeybindings>();
 
     ipc::spawn_daemon_ipc_server(tx.clone())?;
+    tray::spawn_tray(tx.clone());
     shortcuts::spawn_global_shortcuts(tx, cfg.keybindings.clone(), reload_rx);
 
     ui::run_prewarmed_gpui_daemon(rx, cfg, reload_tx);

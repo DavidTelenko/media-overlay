@@ -142,6 +142,16 @@ fn app_icon_path() -> PathBuf {
     app_icon_path_for(xdg.as_deref(), &home)
 }
 
+/// Monochrome KDE-style symbolic variant (recolored by the shell) used by the tray.
+fn tray_icon_path_for(app_icon: &std::path::Path) -> PathBuf {
+    // <data_home>/icons/hicolor/scalable/{apps -> status}/media-overlay-symbolic.svg
+    app_icon
+        .parent()
+        .and_then(|p| p.parent())
+        .unwrap_or(app_icon)
+        .join("status/media-overlay-symbolic.svg")
+}
+
 fn refresh_icon_cache(icon_path: &std::path::Path) {
     // icon_path is <data_home>/icons/hicolor/scalable/apps/media-overlay.svg
     if let Some(hicolor_dir) = icon_path
@@ -164,17 +174,71 @@ fn install_app_icon() -> Result<PathBuf> {
     if let Some(parent) = icon_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&icon_path, crate::assets::APP_ICON_SVG)
-        .with_context(|| format!("failed to write {}", icon_path.display()))?;
+    let tray_path = tray_icon_path_for(&icon_path);
+    for (path, bytes) in [
+        (&icon_path, crate::assets::APP_ICON_SVG),
+        (&tray_path, crate::assets::TRAY_ICON_SVG),
+    ] {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, bytes)
+            .with_context(|| format!("failed to write {}", path.display()))?;
+    }
     refresh_icon_cache(&icon_path);
     Ok(icon_path)
 }
 
+fn install_desktop_entry(exe_str: &str) -> Result<PathBuf> {
+    let path = desktop_entry_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&path, desktop_entry_content(exe_str))
+        .with_context(|| format!("failed to write {}", path.display()))?;
+    Ok(path)
+}
+
 pub fn ensure_app_icon_installed() {
+    if !desktop_entry_path().exists()
+        && let Ok(exe) = std::env::current_exe()
+    {
+        let _ = install_desktop_entry(&exe.to_string_lossy());
+    }
+
     let icon_path = app_icon_path();
-    if !icon_path.exists() {
+    if !icon_path.exists() || !tray_icon_path_for(&icon_path).exists() {
         let _ = install_app_icon();
     }
+}
+
+fn desktop_entry_path_for(xdg_data_home: Option<&str>, home: &str) -> PathBuf {
+    let data_home = match xdg_data_home.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => PathBuf::from(home).join(".local/share"),
+    };
+    data_home.join("applications/media-overlay.desktop")
+}
+
+fn desktop_entry_path() -> PathBuf {
+    let xdg = std::env::var("XDG_DATA_HOME").ok();
+    desktop_entry_path_for(xdg.as_deref(), &home_dir().to_string_lossy())
+}
+
+/// Hidden from app launchers (`NoDisplay`); exists so shells map the window/tray to the app icon.
+fn desktop_entry_content(exe_str: &str) -> String {
+    format!(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Name=Media Overlay\n\
+         Comment=Media source selector overlay\n\
+         Exec={exe_str} daemon\n\
+         Icon=media-overlay\n\
+         StartupWMClass=media-overlay\n\
+         NoDisplay=true\n\
+         Terminal=false\n\
+         Categories=AudioVideo;Audio;\n"
+    )
 }
 
 fn systemd_unit_content(exe_str: &str, env: DesktopEnv) -> String {
@@ -282,6 +346,9 @@ pub fn run_setup() -> Result<()> {
     let icon_path = install_app_icon()?;
     println!("==> Installed app icon at {}", icon_path.display());
 
+    let desktop_path = install_desktop_entry(&exe_str)?;
+    println!("==> Installed desktop entry at {}", desktop_path.display());
+
     // Run desktop-environment-specific setup procedure.
     if let Some((name, script)) = env.env_script() {
         run_env_script(name, script, "setup")?;
@@ -343,10 +410,18 @@ pub fn run_uninstall() -> Result<()> {
     }
 
     let icon_path = app_icon_path();
-    if icon_path.symlink_metadata().is_ok() {
-        let _ = std::fs::remove_file(&icon_path);
-        refresh_icon_cache(&icon_path);
-        println!("==> Removed {}", icon_path.display());
+    for path in [tray_icon_path_for(&icon_path), icon_path.clone()] {
+        if path.symlink_metadata().is_ok() {
+            let _ = std::fs::remove_file(&path);
+            println!("==> Removed {}", path.display());
+        }
+    }
+    refresh_icon_cache(&icon_path);
+
+    let desktop_path = desktop_entry_path();
+    if desktop_path.symlink_metadata().is_ok() {
+        let _ = std::fs::remove_file(&desktop_path);
+        println!("==> Removed {}", desktop_path.display());
     }
 
     let local_bin = home_dir().join(".local/bin/media-overlay");
@@ -409,6 +484,32 @@ mod tests {
         let gnome_unit = systemd_unit_content("/usr/bin/media-overlay", DesktopEnv::Gnome);
         assert!(!gnome_unit.contains("plasma-kglobalaccel.service"));
         assert!(gnome_unit.contains("ExecStart=/usr/bin/media-overlay daemon"));
+    }
+
+    #[test]
+    fn desktop_entry_is_hidden_and_points_to_daemon() {
+        assert_eq!(
+            desktop_entry_path_for(None, "/home/alice"),
+            PathBuf::from("/home/alice/.local/share/applications/media-overlay.desktop")
+        );
+        let content = desktop_entry_content("/bin/media-overlay");
+        assert!(content.contains("Exec=/bin/media-overlay daemon\n"));
+        assert!(content.contains("NoDisplay=true\n"));
+        assert!(content.contains("StartupWMClass=media-overlay\n"));
+    }
+
+    #[test]
+    fn tray_icon_lives_in_status_category_next_to_app_icon() {
+        let app = app_icon_path_for(None, "/home/alice");
+        assert_eq!(
+            tray_icon_path_for(&app),
+            PathBuf::from(
+                "/home/alice/.local/share/icons/hicolor/scalable/status/media-overlay-symbolic.svg"
+            )
+        );
+        let svg = std::str::from_utf8(crate::assets::TRAY_ICON_SVG).unwrap();
+        assert!(svg.contains("id=\"current-color-scheme\""));
+        assert!(svg.contains("ColorScheme-Text"));
     }
 
     #[test]

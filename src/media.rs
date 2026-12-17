@@ -436,6 +436,16 @@ fn sink_matches_mpris(sink: &PactlSinkInput, mpris: &MprisEntry) -> bool {
         .unwrap_or_default();
 
     let mb = &mpris.base_name;
+    let squash = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+    let mbs = squash(mb);
+    if !mbs.is_empty() && (squash(&app) == mbs || squash(&bin) == mbs) {
+        return true;
+    }
+    // Streams that only carry a short node name (e.g. "Telegram" for "telegramdesktop").
+    let nodes = squash(&node);
+    if nodes.len() >= 4 && mbs.starts_with(&nodes) {
+        return true;
+    }
     if app == *mb || bin == *mb || node == *mb {
         return true;
     }
@@ -634,7 +644,9 @@ pub fn discover_media() -> Vec<MediaInput> {
     }
 
     for (idx, s) in sinks.iter().enumerate() {
-        if used_sinks[idx] {
+        if used_sinks[idx] || mpris_list.iter().any(|m| sink_matches_mpris(s, m)) {
+            // Secondary streams of an app that already has an MPRIS entry
+            // (e.g. "Playback Stream") are not separate sources.
             continue;
         }
         let raw_app = s
@@ -1133,6 +1145,35 @@ mod tests {
             adjust_volume_with_backend(&mut sink_source, 5, &sink_backend).unwrap(),
             150
         );
+    }
+
+    #[test]
+    fn sink_matches_mpris_ignoring_spaces_and_case() {
+        let mpris = MprisEntry {
+            bus_name: "org.mpris.MediaPlayer2.telegramdesktop".into(),
+            base_name: "telegramdesktop".into(),
+            status: PlaybackStatus::Playing,
+            title: String::new(),
+            artist: String::new(),
+            art_url: String::new(),
+            volume: None,
+            position_us: None,
+            length_us: None,
+        };
+        let sink = PactlSinkInput {
+            index: 1,
+            corked: false,
+            mute: false,
+            volume: HashMap::new(),
+            properties: HashMap::from([("application.name".into(), "Telegram Desktop".into())]),
+        };
+        assert!(sink_matches_mpris(&sink, &mpris));
+
+        let node_only = PactlSinkInput {
+            properties: HashMap::from([("node.name".into(), "Telegram".into())]),
+            ..sink
+        };
+        assert!(sink_matches_mpris(&node_only, &mpris));
     }
 
     #[test]

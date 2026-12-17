@@ -83,22 +83,32 @@ impl From<&MediaInput> for SavedSource {
 }
 
 impl SavedSource {
-    pub fn matches(&self, item: &MediaInput) -> bool {
-        if let (Some(a), Some(b)) = (&self.mpris_bus, &item.mpris_bus)
-            && a == b {
-                return true;
-            }
+    pub fn matches_exact(&self, item: &MediaInput) -> bool {
         if self.id == item.id {
             return true;
         }
-        if !self.app_key.is_empty() && self.app_key == item.app_key {
-            return true;
+        if let (Some(a), Some(b)) = (&self.mpris_bus, &item.mpris_bus) {
+            return a == b;
         }
         if let (Some(a), Some(b)) = (self.sink_input_id, item.sink_input_id)
-            && a == b {
-                return true;
-            }
+            && a == b
+        {
+            return true;
+        }
         false
+    }
+
+    /// Resolve this saved source's position in `items`, preferring exact identity matches
+    /// (`id`, `mpris_bus`, `sink_input_id`) over `app_key` fallback so distinct sources
+    /// sharing an `app_key` (e.g. `plasma-browser-integration` and `chromium`) never collide.
+    pub fn find_index(&self, items: &[MediaInput]) -> Option<usize> {
+        if let Some(idx) = items.iter().position(|item| self.matches_exact(item)) {
+            return Some(idx);
+        }
+        if !self.app_key.is_empty() {
+            return items.iter().position(|item| item.app_key == self.app_key);
+        }
+        None
     }
 }
 
@@ -1242,5 +1252,81 @@ mod tests {
                 "notify:Spotify:Time->13",
             ]
         );
+    }
+
+    #[test]
+    fn saved_source_find_index_prefers_exact_identity_over_app_key_fallback() {
+        let browser_pbi = MediaInput {
+            id: "mpris:org.mpris.MediaPlayer2.plasma-browser-integration".into(),
+            app_key: "browser".into(),
+            app_name: "Browser".into(),
+            title: "Tab A".into(),
+            artist: String::new(),
+            status: PlaybackStatus::Paused,
+            volume: 100,
+            muted: false,
+            sink_input_id: None,
+            mpris_bus: Some("org.mpris.MediaPlayer2.plasma-browser-integration".into()),
+            position_us: None,
+            length_us: None,
+            icon_path: None,
+            icon_glyph: "▶".into(),
+        };
+        let chrome = MediaInput {
+            id: "mpris:org.mpris.MediaPlayer2.chromium.instance279484".into(),
+            app_key: "browser".into(),
+            app_name: "Chrome".into(),
+            title: "Tab B".into(),
+            artist: String::new(),
+            status: PlaybackStatus::Paused,
+            volume: 100,
+            muted: false,
+            sink_input_id: None,
+            mpris_bus: Some("org.mpris.MediaPlayer2.chromium.instance279484".into()),
+            position_us: None,
+            length_us: None,
+            icon_path: None,
+            icon_glyph: "▶".into(),
+        };
+        let sink_a = MediaInput {
+            id: "sink:10".into(),
+            app_key: "browser".into(),
+            app_name: "Chrome".into(),
+            title: "Audio 1".into(),
+            artist: String::new(),
+            status: PlaybackStatus::Playing,
+            volume: 100,
+            muted: false,
+            sink_input_id: Some(10),
+            mpris_bus: None,
+            position_us: None,
+            length_us: None,
+            icon_path: None,
+            icon_glyph: "▶".into(),
+        };
+        let sink_b = MediaInput {
+            id: "sink:20".into(),
+            sink_input_id: Some(20),
+            title: "Audio 2".into(),
+            ..sink_a.clone()
+        };
+
+        let items = vec![browser_pbi.clone(), chrome.clone(), sink_a.clone(), sink_b.clone()];
+        assert_eq!(SavedSource::from(&browser_pbi).find_index(&items), Some(0));
+        assert_eq!(SavedSource::from(&chrome).find_index(&items), Some(1));
+        assert_eq!(SavedSource::from(&sink_a).find_index(&items), Some(2));
+        assert_eq!(SavedSource::from(&sink_b).find_index(&items), Some(3));
+
+        // When exact identity is gone (e.g. restarted browser with new PID), falls back to app_key.
+        let restarted_chrome = SavedSource {
+            id: "mpris:org.mpris.MediaPlayer2.chromium.instance999999".into(),
+            app_key: "browser".into(),
+            app_name: "Chrome".into(),
+            mpris_bus: Some("org.mpris.MediaPlayer2.chromium.instance999999".into()),
+            sink_input_id: None,
+            last_volume: 100,
+            muted: false,
+        };
+        assert_eq!(restarted_chrome.find_index(&items), Some(0));
     }
 }

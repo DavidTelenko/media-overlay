@@ -8,3 +8,4 @@
 - [x] fix: ensure all sources are visible in overlay, currently if there's more than 4 items it tends to clip the last item. Ensure that the size of the overlay fits 3 items and then it just scrolls to the next one.
 - [x] feat: add icons to the overlay (play/paused/stopped, recording-style active circle) and a custom media-overlay SVG icon for the overlay header, notifications, and hicolor icon theme.
 - [x] fix: the border in the overlay is wacky, make sure it's always visible, and add a little bit of margin to the whole window (outside of the border, make it fully transparent).
+- [x] fix: ensure next_source/prev_source iterates over all entries regardless of UI visible list limit or shared app_key values.

@@ -112,7 +112,9 @@ impl DaemonState {
         self.last_refresh = Instant::now();
 
         if let Some(saved) = &mut self.saved_source {
-            if let Some(live) = self.items.iter().find(|i| saved.matches(i)) {
+            if let Some(idx) = saved.find_index(&self.items) {
+                let live = &self.items[idx];
+                saved.id = live.id.clone();
                 if live.sink_input_id.is_some() {
                     saved.sink_input_id = live.sink_input_id;
                 }
@@ -155,7 +157,7 @@ fn cycle_source_index(
     if len == 0 {
         return None;
     }
-    let next_idx = match saved_source.and_then(|s| items.iter().position(|i| s.matches(i))) {
+    let next_idx = match saved_source.and_then(|s| s.find_index(items)) {
         Some(idx) if forward => (idx + 1) % len,
         Some(idx) => (idx + len - 1) % len,
         None if forward => 0,
@@ -176,7 +178,7 @@ impl MediaOverlayView {
         let cursor = state
             .saved_source
             .as_ref()
-            .and_then(|s| state.items.iter().position(|i| s.matches(i)))
+            .and_then(|s| s.find_index(&state.items))
             .unwrap_or(0);
         let scroll_handle = ScrollHandle::new();
         let offset = scroll_offset_for_cursor(cursor, state.items.len(), 0.0);
@@ -320,8 +322,9 @@ impl Render for MediaOverlayView {
                     .child("No active media players or audio streams"),
             );
         } else {
+            let saved_idx = saved_source.as_ref().and_then(|s| s.find_index(&items));
             for (idx, item) in items.iter().enumerate() {
-                let is_saved = saved_source.as_ref().is_some_and(|s| s.matches(item));
+                let is_saved = saved_idx == Some(idx);
                 let is_focused = idx == cursor;
                 let item_id = item.id.clone();
 
@@ -1061,12 +1064,9 @@ fn handle_volume(delta: i32, cx: &mut App) {
         if let Some(source) = st.saved_source.as_ref() {
             let vol = source.last_volume;
             let muted = source.muted;
-            let snapshot = source.clone();
-            for item in &mut st.items {
-                if snapshot.matches(item) {
-                    item.volume = vol;
-                    item.muted = muted;
-                }
+            if let Some(idx) = source.find_index(&st.items) {
+                st.items[idx].volume = vol;
+                st.items[idx].muted = muted;
             }
             true
         } else {
@@ -1255,6 +1255,58 @@ mod tests {
         ));
         assert_eq!(cycle_source_index(&items, Some(&stale), true), Some(0));
         assert_eq!(cycle_source_index(&items, Some(&stale), false), Some(2));
+    }
+
+    #[test]
+    fn cycle_source_index_iterates_all_entries_beyond_visible_limit_and_shared_app_keys() {
+        // 5 items (> MAX_VISIBLE_ITEMS = 3), with two distinct entries sharing app_key = "browser".
+        let items = vec![
+            mock_input(
+                "mpris:org.mpris.MediaPlayer2.plasma-browser-integration",
+                "browser",
+                "org.mpris.MediaPlayer2.plasma-browser-integration",
+            ),
+            mock_input(
+                "mpris:org.mpris.MediaPlayer2.kdeconnect",
+                "kdeconnect",
+                "org.mpris.MediaPlayer2.kdeconnect",
+            ),
+            mock_input(
+                "mpris:org.mpris.MediaPlayer2.spotify",
+                "spotify",
+                "org.mpris.MediaPlayer2.spotify",
+            ),
+            mock_input(
+                "mpris:org.mpris.MediaPlayer2.chromium.instance279484",
+                "browser",
+                "org.mpris.MediaPlayer2.chromium.instance279484",
+            ),
+            mock_input(
+                "mpris:org.mpris.MediaPlayer2.TelegramDesktop",
+                "telegramdesktop",
+                "org.mpris.MediaPlayer2.TelegramDesktop",
+            ),
+        ];
+        assert!(items.len() > MAX_VISIBLE_ITEMS);
+
+        // Forward cycling visits every single entry and wraps back to 0.
+        let mut saved = Some(SavedSource::from(&items[0]));
+        let mut forward_visited = Vec::new();
+        for _ in 0..items.len() {
+            let idx = cycle_source_index(&items, saved.as_ref(), true).unwrap();
+            forward_visited.push(idx);
+            saved = Some(SavedSource::from(&items[idx]));
+        }
+        assert_eq!(forward_visited, vec![1, 2, 3, 4, 0]);
+
+        // Backward cycling visits every single entry in reverse and wraps back to 0.
+        let mut backward_visited = Vec::new();
+        for _ in 0..items.len() {
+            let idx = cycle_source_index(&items, saved.as_ref(), false).unwrap();
+            backward_visited.push(idx);
+            saved = Some(SavedSource::from(&items[idx]));
+        }
+        assert_eq!(backward_visited, vec![4, 3, 2, 1, 0]);
     }
 
     #[test]

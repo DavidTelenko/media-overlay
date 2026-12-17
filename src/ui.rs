@@ -21,6 +21,8 @@ const CARD_PADDING: f32 = 14.0;
 const CARD_BORDER: f32 = 2.0;
 const CARD_GAP: f32 = 10.0;
 const CARD_RADIUS: f32 = 16.0;
+const LIST_INSET: f32 = 2.0;
+const ROW_BORDER: f32 = 1.5;
 const MAX_VISIBLE_ITEMS: usize = 3;
 const ROW_HEIGHT: f32 = 64.0;
 const ROW_GAP: f32 = 6.0;
@@ -215,19 +217,15 @@ fn with_alpha(color: u32, alpha: u8) -> u32 {
     (color & 0xffff_ff00) | (alpha as u32)
 }
 
-fn snap_to_device_pixels(value: f32, scale: f32) -> f32 {
-    if scale > 0.0 {
-        (value * scale).round() / scale
-    } else {
-        value
-    }
-}
-
 fn snap_bounds_to_device_pixels(bounds: Bounds<gpui::Pixels>, scale: f32) -> Bounds<gpui::Pixels> {
-    let left = snap_to_device_pixels(f32::from(bounds.origin.x), scale);
-    let top = snap_to_device_pixels(f32::from(bounds.origin.y), scale);
-    let right = snap_to_device_pixels(f32::from(bounds.right()), scale);
-    let bottom = snap_to_device_pixels(f32::from(bounds.bottom()), scale);
+    if scale <= 0.0 {
+        return bounds;
+    }
+    // Snap inward so the quad never protrudes past its layout box or parent ContentMask.
+    let left = (f32::from(bounds.origin.x) * scale).ceil() / scale;
+    let top = (f32::from(bounds.origin.y) * scale).ceil() / scale;
+    let right = ((f32::from(bounds.right()) * scale).floor() / scale).max(left);
+    let bottom = ((f32::from(bounds.bottom()) * scale).floor() / scale).max(top);
     Bounds::from_corners(point(px(left), px(top)), point(px(right), px(bottom)))
 }
 
@@ -300,6 +298,7 @@ impl Render for MediaOverlayView {
             .id("media-list")
             .flex_1()
             .min_h(px(0.0))
+            .p(px(LIST_INSET))
             .overflow_y_scroll()
             .track_scroll(&self.scroll_handle)
             .flex()
@@ -423,7 +422,12 @@ impl Render for MediaOverlayView {
                         cx.global_mut::<DaemonState>().popup = None;
                         window.remove_window();
                     }))
-                    .child(rounded_quad_frame(0x0000_0000, row_border_color, 1.0, 11.0))
+                    .child(rounded_quad_frame(
+                        0x0000_0000,
+                        row_border_color,
+                        ROW_BORDER,
+                        11.0,
+                    ))
                     .child(icon_box)
                     .child(
                         div()
@@ -710,7 +714,7 @@ impl Render for MediaOverlayView {
 
 fn list_height(item_count: usize) -> f32 {
     let visible = item_count.clamp(1, MAX_VISIBLE_ITEMS);
-    visible as f32 * ROW_HEIGHT + visible.saturating_sub(1) as f32 * ROW_GAP
+    LIST_INSET * 2.0 + visible as f32 * ROW_HEIGHT + visible.saturating_sub(1) as f32 * ROW_GAP
 }
 
 fn overlay_width() -> f32 {
@@ -731,12 +735,15 @@ fn scroll_offset_for_cursor(cursor: usize, item_count: usize, current_scroll_top
     }
     let clamped_cursor = cursor.min(item_count - 1);
     let viewport_h = list_height(item_count);
-    let content_h = item_count as f32 * ROW_HEIGHT + (item_count - 1) as f32 * ROW_GAP;
+    let content_h =
+        LIST_INSET * 2.0 + item_count as f32 * ROW_HEIGHT + (item_count - 1) as f32 * ROW_GAP;
     let max_scroll = (content_h - viewport_h).max(0.0);
 
     let pitch = ROW_HEIGHT + ROW_GAP;
+    // Include LIST_INSET above and below the focused row so its border never touches
+    // the scroll container's top or bottom clip edge.
     let item_top = clamped_cursor as f32 * pitch;
-    let item_bottom = item_top + ROW_HEIGHT;
+    let item_bottom = item_top + ROW_HEIGHT + LIST_INSET * 2.0;
 
     let mut scroll_top = current_scroll_top.clamp(0.0, max_scroll);
     if item_top < scroll_top {
@@ -1253,24 +1260,28 @@ mod tests {
     #[test]
     fn overlay_height_fits_up_to_three_items_and_caps_above_three() {
         let outer = WINDOW_MARGIN * 2.0;
+        let inset = LIST_INSET * 2.0;
 
-        assert_eq!(list_height(0), ROW_HEIGHT);
-        assert_eq!(list_height(1), ROW_HEIGHT);
-        assert_eq!(list_height(2), 2.0 * ROW_HEIGHT + ROW_GAP);
-        assert_eq!(list_height(3), 3.0 * ROW_HEIGHT + 2.0 * ROW_GAP);
+        assert_eq!(list_height(0), inset + ROW_HEIGHT);
+        assert_eq!(list_height(1), inset + ROW_HEIGHT);
+        assert_eq!(list_height(2), inset + 2.0 * ROW_HEIGHT + ROW_GAP);
+        assert_eq!(list_height(3), inset + 3.0 * ROW_HEIGHT + 2.0 * ROW_GAP);
         assert_eq!(list_height(4), list_height(3));
         assert_eq!(list_height(10), list_height(3));
 
         assert_eq!(overlay_width(), CARD_WIDTH + outer);
         assert_eq!(overlay_height(0), outer + CHROME_HEIGHT + list_height(1));
-        assert_eq!(overlay_height(1), outer + CHROME_HEIGHT + ROW_HEIGHT);
+        assert_eq!(
+            overlay_height(1),
+            outer + CHROME_HEIGHT + inset + ROW_HEIGHT
+        );
         assert_eq!(
             overlay_height(2),
-            outer + CHROME_HEIGHT + 2.0 * ROW_HEIGHT + ROW_GAP
+            outer + CHROME_HEIGHT + inset + 2.0 * ROW_HEIGHT + ROW_GAP
         );
         assert_eq!(
             overlay_height(3),
-            outer + CHROME_HEIGHT + 3.0 * ROW_HEIGHT + 2.0 * ROW_GAP
+            outer + CHROME_HEIGHT + inset + 3.0 * ROW_HEIGHT + 2.0 * ROW_GAP
         );
         assert_eq!(overlay_height(4), overlay_height(3));
         assert_eq!(overlay_height(8), overlay_height(3));
@@ -1280,7 +1291,9 @@ mod tests {
         assert_eq!(sz.height, px(overlay_height(3)));
         const {
             assert!(WINDOW_MARGIN > 0.0);
+            assert!(LIST_INSET > 0.0);
             assert!(CARD_BORDER >= 2.0);
+            assert!(ROW_BORDER >= 1.5);
         }
     }
 
@@ -1338,9 +1351,15 @@ mod tests {
 
     #[test]
     fn device_pixel_snapping_aligns_bounds_and_border_across_scales() {
-        let raw = Bounds::new(point(px(10.0), px(10.0)), size(px(490.0), px(316.0)));
+        let raw = Bounds::new(point(px(10.3), px(10.7)), size(px(489.4), px(315.6)));
         for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
             let snapped = snap_bounds_to_device_pixels(raw, scale);
+            // Snapped bounds must stay strictly inside raw bounds (never protrude past ContentMask).
+            assert!(f32::from(snapped.origin.x) >= f32::from(raw.origin.x) - 1e-4);
+            assert!(f32::from(snapped.origin.y) >= f32::from(raw.origin.y) - 1e-4);
+            assert!(f32::from(snapped.right()) <= f32::from(raw.right()) + 1e-4);
+            assert!(f32::from(snapped.bottom()) <= f32::from(raw.bottom()) + 1e-4);
+
             for edge in [
                 f32::from(snapped.origin.x),
                 f32::from(snapped.origin.y),
@@ -1354,7 +1373,7 @@ mod tests {
                 );
             }
 
-            for border in [1.0_f32, CARD_BORDER] {
+            for border in [ROW_BORDER, CARD_BORDER] {
                 let snapped_w = snap_border_width(border, scale);
                 let dp_w = snapped_w * scale;
                 assert!(dp_w >= 1.0 - 1e-4);

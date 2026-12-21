@@ -3191,6 +3191,9 @@ dependencies = [
  "raw-window-handle",
  "serde",
  "toml 0.8.23",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols-plasma",
  "windows",
 ]
 

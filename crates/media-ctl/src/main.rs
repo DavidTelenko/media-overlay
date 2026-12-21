@@ -12,7 +12,7 @@ mod lifecycle_win;
 mod shortcuts;
 #[cfg(all(windows, feature = "overlay"))]
 mod shortcuts_win;
-#[cfg(all(target_os = "linux", feature = "overlay"))]
+#[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "overlay"))]
 mod tray;
 
 #[cfg(feature = "overlay")]
@@ -449,7 +449,30 @@ fn invoke_overlay(action: Option<OverlayAction>) -> Result<()> {
 }
 
 #[cfg(feature = "overlay")]
+#[cfg_attr(not(windows), allow(dead_code))]
+fn should_detach_console_for_process_count(attached_process_count: u32) -> bool {
+    attached_process_count == 1
+}
+
+/// Detaches a dedicated Windows console window if Windows spawned one exclusively for this
+/// process (e.g. logon startup via `HKCU\...\Run` or a shortcut), preventing a console
+/// taskbar button while leaving inherited interactive terminals untouched.
+#[cfg(all(windows, feature = "overlay"))]
+fn detach_owned_console() {
+    use windows::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
+
+    let mut pids = [0u32; 2];
+    let count = unsafe { GetConsoleProcessList(&mut pids) };
+    if should_detach_console_for_process_count(count) {
+        let _ = unsafe { FreeConsole() };
+    }
+}
+
+#[cfg(feature = "overlay")]
 fn run_standalone() -> Result<()> {
+    #[cfg(windows)]
+    detach_owned_console();
+
     let cfg = media_gpui_overlay::load_config();
     let backend = PlatformBackend::new()?;
     let controller = Arc::new(crate::backend::BackendOverlayController::new(backend, None));
@@ -459,6 +482,9 @@ fn run_standalone() -> Result<()> {
 
 #[cfg(feature = "overlay")]
 fn run_daemon() -> Result<()> {
+    #[cfg(windows)]
+    detach_owned_console();
+
     #[cfg(target_os = "linux")]
     lifecycle::ensure_app_icon_installed();
 
@@ -467,11 +493,13 @@ fn run_daemon() -> Result<()> {
 
     ipc::spawn_daemon_ipc_server(tx.clone())?;
 
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    tray::spawn_tray(tx.clone());
+
     #[cfg(target_os = "linux")]
     let reload_tx = {
         let (reload_tx, reload_rx) =
             async_channel::unbounded::<media_gpui_overlay::ResolvedKeybindings>();
-        tray::spawn_tray(tx.clone());
         shortcuts::spawn_global_shortcuts(tx.clone(), cfg.keybindings.clone(), reload_rx);
         Some(reload_tx)
     };
@@ -512,4 +540,16 @@ fn run_daemon() -> Result<()> {
     ));
     media_gpui_overlay::run_prewarmed_overlay_daemon(rx, cfg, controller);
     Ok(())
+}
+
+#[cfg(all(test, feature = "overlay"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detach_console_only_when_process_owns_console_exclusively() {
+        assert!(!should_detach_console_for_process_count(0));
+        assert!(should_detach_console_for_process_count(1));
+        assert!(!should_detach_console_for_process_count(2));
+    }
 }

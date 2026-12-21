@@ -17,6 +17,7 @@ use media_core::{
 use crate::assets;
 use crate::config::{self, AppConfig, ResolvedKeybindings};
 use crate::hooks::{OverlayCommand, OverlayController};
+use crate::platform_window::OverlayWindowGuard;
 
 const WINDOW_MARGIN: f32 = 10.0;
 const CARD_WIDTH: f32 = 490.0;
@@ -57,11 +58,34 @@ actions!(
 #[cfg(feature = "volume")]
 actions!(media_overlay_volume, [VolumeUpAction, VolumeDownAction]);
 
-/// Minimal invisible 1x1 keeper window that keeps GPUI's graphics context pre-warmed.
-struct KeeperView;
+/// Minimal invisible 1x1 keeper window that keeps GPUI's graphics context pre-warmed
+/// without appearing in the taskbar, dock, or window switcher.
+struct KeeperView {
+    window_guard: OverlayWindowGuard,
+    unmap_pending: bool,
+}
+
+impl KeeperView {
+    fn new(window: &mut Window) -> Self {
+        Self {
+            window_guard: OverlayWindowGuard::attach(window, true),
+            unmap_pending: false,
+        }
+    }
+}
 
 impl Render for KeeperView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.unmap_pending {
+            self.unmap_pending = true;
+            cx.spawn(async move |this, cx| {
+                let _ = this.update(cx, |view, _cx| {
+                    view.unmap_pending = false;
+                    view.window_guard.unmap_keeper_surface();
+                });
+            })
+            .detach();
+        }
         div().size_full().bg(rgba(0x0000_0000))
     }
 }
@@ -173,11 +197,13 @@ pub struct MediaOverlayView {
     cursor: usize,
     opened_at: Instant,
     unmaximize_fallback_scheduled: bool,
+    window_guard: OverlayWindowGuard,
     _bounds_subscription: Subscription,
 }
 
 impl MediaOverlayView {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let window_guard = OverlayWindowGuard::attach(window, false);
         let state = cx.global::<DaemonState>();
         let cursor = state
             .saved_target
@@ -189,7 +215,8 @@ impl MediaOverlayView {
         if offset > 0.0 {
             scroll_handle.set_offset(point(px(0.0), px(-offset)));
         }
-        let bounds_subscription = cx.observe_window_bounds(window, |_view, window, cx| {
+        let bounds_subscription = cx.observe_window_bounds(window, |view, window, cx| {
+            view.window_guard.ensure_taskbar_hidden();
             let count = cx.global::<DaemonState>().items.len();
             sync_popup_window_size(window, count);
             #[cfg(windows)]
@@ -202,6 +229,7 @@ impl MediaOverlayView {
             cursor,
             opened_at: Instant::now(),
             unmaximize_fallback_scheduled: false,
+            window_guard,
             _bounds_subscription: bounds_subscription,
         }
     }
@@ -288,7 +316,7 @@ fn status_icon_path(status: PlaybackStatus) -> &'static str {
     }
 }
 
-fn dismiss_popup(window: &mut Window, cx: &mut App) {
+fn dismiss_popup(view: &mut MediaOverlayView, window: &mut Window, cx: &mut App) {
     let quit = cx.global::<DaemonState>().quit_on_close;
     #[cfg(windows)]
     if !quit {
@@ -305,6 +333,7 @@ fn dismiss_popup(window: &mut Window, cx: &mut App) {
         st.popup_visible = false;
         st.popup_opened_at = None;
     }
+    view.window_guard.release();
     window.remove_window();
     if quit {
         cx.quit();
@@ -476,9 +505,9 @@ impl Render for MediaOverlayView {
                     })
                     .hover(move |s| s.bg(rgba(theme.surface_hover)))
                     .cursor_pointer()
-                    .on_click(cx.listener(move |_view, _ev, window, cx| {
+                    .on_click(cx.listener(move |view, _ev, window, cx| {
                         cx.global_mut::<DaemonState>().select_by_id(&item_id);
-                        dismiss_popup(window, cx);
+                        dismiss_popup(view, window, cx);
                     }))
                     .child(rounded_quad_frame(
                         0x0000_0000,
@@ -678,8 +707,8 @@ impl Render for MediaOverlayView {
                                     .text_color(rgba(theme.text))
                             })
                             .cursor_pointer()
-                            .on_click(cx.listener(|_, _, window, cx| {
-                                dismiss_popup(window, cx);
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                dismiss_popup(view, window, cx);
                             }))
                             .child("Esc"),
                     ),
@@ -729,7 +758,7 @@ impl Render for MediaOverlayView {
                 if let Some(id) = selected_id {
                     cx.global_mut::<DaemonState>().select_by_id(&id);
                 }
-                dismiss_popup(window, cx);
+                dismiss_popup(view, window, cx);
             }))
             .on_action(cx.listener(|_, _: &PlayPauseAction, _, cx| {
                 handle_command(OverlayCommand::PlayPause, cx);
@@ -755,8 +784,8 @@ impl Render for MediaOverlayView {
             .on_action(cx.listener(|_, _: &ReloadConfigAction, _, cx| {
                 handle_command(OverlayCommand::ReloadConfig, cx);
             }))
-            .on_action(cx.listener(|_, _: &HideOverlayAction, window, cx| {
-                dismiss_popup(window, cx);
+            .on_action(cx.listener(|view, _: &HideOverlayAction, window, cx| {
+                dismiss_popup(view, window, cx);
             }));
 
         #[cfg(feature = "volume")]
@@ -1197,6 +1226,7 @@ fn open_popup_window(cx: &mut App) {
                     window.activate_window();
                 }
                 window.focus(&view.focus_handle);
+                view.window_guard.ensure_taskbar_hidden();
                 cx.notify();
             })
             .is_ok();
@@ -1237,6 +1267,7 @@ fn open_popup_window(cx: &mut App) {
                 #[cfg(windows)]
                 let _ = cx;
                 window.focus(&view.focus_handle);
+                view.window_guard.ensure_taskbar_hidden();
             });
             spawn_live_progress_ticker(cx);
         }
@@ -1328,7 +1359,8 @@ fn close_popup_window(cx: &mut App) -> bool {
         .unwrap_or_default();
     if remaining.is_zero() {
         return handle
-            .update(cx, |_view, window, _cx| {
+            .update(cx, |view, window, _cx| {
+                view.window_guard.release();
                 window.remove_window();
             })
             .is_ok();
@@ -1336,7 +1368,8 @@ fn close_popup_window(cx: &mut App) -> bool {
     cx.spawn(async move |cx| {
         cx.background_executor().timer(remaining).await;
         let _ = cx.update(|cx| {
-            let _ = handle.update(cx, |_view, window, _cx| {
+            let _ = handle.update(cx, |view, window, _cx| {
+                view.window_guard.release();
                 window.remove_window();
             });
         });
@@ -1649,13 +1682,15 @@ pub fn run_prewarmed_overlay_daemon(
                 kind: WindowKind::PopUp,
                 is_movable: false,
                 is_resizable: false,
-                is_minimizable: true,
+                is_minimizable: false,
                 window_background: WindowBackgroundAppearance::Transparent,
                 window_decorations: Some(WindowDecorations::Client),
                 app_id: Some("media-overlay-keeper".into()),
                 ..Default::default()
             };
-            let _keeper = cx.open_window(keeper_opts, |_window, cx| cx.new(|_| KeeperView));
+            let _keeper = cx.open_window(keeper_opts, |window, cx| {
+                cx.new(|_| KeeperView::new(window))
+            });
 
             #[cfg(windows)]
             prewarm_popup_window(cx);

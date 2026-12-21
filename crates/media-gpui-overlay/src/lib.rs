@@ -1,6 +1,7 @@
 pub mod assets;
 pub mod config;
 pub mod hooks;
+mod platform_window;
 pub mod view;
 
 pub use config::{

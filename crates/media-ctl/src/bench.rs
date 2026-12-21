@@ -2,8 +2,8 @@ use std::time::{Duration, Instant};
 
 use zbus::blocking::Connection;
 
+#[cfg(feature = "overlay")]
 use crate::ipc;
-use crate::media;
 
 fn summarize(name: &str, mut samples: Vec<Duration>) {
     if samples.is_empty() {
@@ -34,25 +34,28 @@ fn bench_fn<F: FnMut()>(iters: usize, mut f: F) -> Vec<Duration> {
 }
 
 pub fn run_benchmarks(iters: usize) {
-    println!("media-overlay performance benchmarks ({iters} iterations each):\n");
+    println!("media-ctl performance benchmarks ({iters} iterations each):\n");
 
     let mpris_samples = bench_fn(iters, || {
-        let _ = media::fetch_mpris_entries_native();
+        let _ = media_linux_mpris::fetch_mpris_entries_native();
     });
     summarize("MPRIS2 discovery (native D-Bus)", mpris_samples);
 
-    let sink_samples = bench_fn(iters, || {
-        let _ = media::fetch_sink_inputs_raw();
-    });
-    summarize("Sink-input discovery (pactl JSON)", sink_samples);
+    #[cfg(feature = "volume")]
+    {
+        let sink_samples = bench_fn(iters, || {
+            let _ = media_linux_mpris::fetch_sink_inputs_raw();
+        });
+        summarize("Sink-input discovery (pactl JSON)", sink_samples);
+    }
 
     let full_samples = bench_fn(iters, || {
-        let _ = media::discover_media();
+        let _ = media_linux_mpris::discover_media();
     });
     summarize("Full discover_media()", full_samples);
 
     if let Ok(conn) = Connection::session() {
-        let players = media::fetch_mpris_entries_native();
+        let players = media_linux_mpris::fetch_mpris_entries_native();
         if let Some(bus) = players.first() {
             let dbus_call_samples = bench_fn(iters, || {
                 let _ = conn.call_method(
@@ -63,17 +66,17 @@ pub fn run_benchmarks(iters: usize) {
                     &("org.mpris.MediaPlayer2.Player", "PlaybackStatus"),
                 );
             });
-            summarize("Single D-Bus MPRIS call (Alt+P path)", dbus_call_samples);
+            summarize("Single D-Bus MPRIS call", dbus_call_samples);
         }
     }
 
+    #[cfg(feature = "overlay")]
     if ipc::send_ping().is_ok() {
         let ipc_samples = bench_fn(iters, || {
             let _ = ipc::send_ping();
         });
         summarize("Daemon Unix socket IPC ping", ipc_samples);
 
-        // Benchmark real warm GPUI overlay open_window latency (10 iterations to avoid flicker).
         let open_iters = iters.min(10);
         let _ = ipc::send_bench_open();
         let mut open_samples = Vec::with_capacity(open_iters);
@@ -84,6 +87,9 @@ pub fn run_benchmarks(iters: usize) {
         }
         summarize("Warm GPUI overlay open_window()", open_samples);
     } else {
-        println!("{:<38} (daemon not running)", "Daemon IPC + warm open_window()");
+        println!(
+            "{:<38} (daemon not running)",
+            "Daemon IPC + warm open_window()"
+        );
     }
 }

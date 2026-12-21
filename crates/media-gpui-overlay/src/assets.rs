@@ -8,12 +8,12 @@ pub const ICON_PAUSE: &str = "icons/pause.svg";
 pub const ICON_STOP: &str = "icons/stop.svg";
 pub const ICON_ACTIVE: &str = "icons/active.svg";
 
-pub const APP_ICON_SVG: &[u8] = include_bytes!("../assets/media-overlay.svg");
-pub const TRAY_ICON_SVG: &[u8] = include_bytes!("../assets/media-overlay-symbolic.svg");
-const PLAY_ICON_SVG: &[u8] = include_bytes!("../assets/icons/play.svg");
-const PAUSE_ICON_SVG: &[u8] = include_bytes!("../assets/icons/pause.svg");
-const STOP_ICON_SVG: &[u8] = include_bytes!("../assets/icons/stop.svg");
-const ACTIVE_ICON_SVG: &[u8] = include_bytes!("../assets/icons/active.svg");
+pub const APP_ICON_SVG: &[u8] = include_bytes!("../../../assets/media-overlay.svg");
+pub const TRAY_ICON_SVG: &[u8] = include_bytes!("../../../assets/media-overlay-symbolic.svg");
+const PLAY_ICON_SVG: &[u8] = include_bytes!("../../../assets/icons/play.svg");
+const PAUSE_ICON_SVG: &[u8] = include_bytes!("../../../assets/icons/pause.svg");
+const STOP_ICON_SVG: &[u8] = include_bytes!("../../../assets/icons/stop.svg");
+const ACTIVE_ICON_SVG: &[u8] = include_bytes!("../../../assets/icons/active.svg");
 
 const ALL_ASSETS: &[(&str, &[u8])] = &[
     (ICON_APP, APP_ICON_SVG),

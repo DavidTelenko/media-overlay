@@ -1,130 +1,72 @@
-# media-overlay
+# media-ctl
 
-A fast, Raycast-style media source selector overlay for Linux Wayland written in Rust and [GPUI](https://gpui.rs), running as a pre-warmed `systemd --user` daemon.
+A cross-platform `playerctl`-compatible media CLI and Raycast-style [GPUI](https://gpui.rs) media selector overlay written in Rust for Linux (**MPRIS v2**) and Windows (**SMTC / GSMTC**).
 
-Pick a media source once from the centered frameless popup — all subsequent playback, track, seek, and per-input volume shortcuts execute directly against that selected source with sub-millisecond MPRIS2 D-Bus latency.
+## Workspace Architecture
 
-## Features
-
-- **Raycast-style frameless overlay**: Centered on the primary monitor, transparent rounded card, Gruvbox Dark theme by default, live playback progress bar + timestamps (`m:ss / m:ss`), and app icons / album art.
-- **Persistent target selection**: Selecting a source in the popup locks it in memory (matching across stream pauses/re-indexing). Subsequent hotkeys act directly on that source without reopening the overlay.
-- **Pre-warmed GPUI daemon**: Keeps Wayland/Vulkan/fontconfig resident so the popup opens in ~20 ms, with native `zbus` MPRIS2 D-Bus calls (~0.1 ms) and zero polling loops.
-- **Native per-DE global shortcuts**: Automatically uses `org.kde.KGlobalAccel` on KDE Plasma and `gsettings` custom keybindings on GNOME — no extra group permissions, native shortcut swallowing, XKB layout support, and live reload.
-- **Configurable TOML config & live reload**: Customize themes, individual hex colors, volume/seek steps, and keybindings in `~/.config/media-overlay/config.toml` and reload live while the overlay is open (`Alt+R`).
-
-## Default Keybindings
-
-### Global (active everywhere)
-
-| Keybinding | Action |
-| --- | --- |
-| `Alt+M` | Toggle the media selector overlay |
-| `Alt+P` | Toggle play / pause on the selected source |
-| `Alt+N` | Next track |
-| `Alt+Shift+N` | Previous track |
-| `Alt+.` | Seek forward 5s (supports key repeat) |
-| `Alt+,` | Seek backward 5s (supports key repeat) |
-| `Alt+V` | Increase volume of the selected input (+5%, supports key repeat) |
-| `Alt+Shift+V` | Decrease volume of the selected input (-5%, supports key repeat) |
-| `Alt+Shift+.` | Switch to the next active media source (without opening the overlay) |
-| `Alt+Shift+,` | Switch to the previous active media source (without opening the overlay) |
-
-### Overlay-only (active while the popup is open)
-
-| Keybinding | Action |
-| --- | --- |
-| `Up` / `Down` or `k` / `j` | Navigate media sources |
-| `Enter` or Click | Save highlighted source as target and close popup |
-| `Alt+R` | Reload `config.toml` live (theme, colors, and global shortcuts) |
-| `Esc` / `Alt+M` | Close popup without changing target |
-
-## Installation
-
-### Requirements
-
-- Linux (Wayland; tested on KDE Plasma 6 and GNOME with PipeWire / `pactl`)
-- Rust toolchain (`cargo`)
-
-### Build, install, and enable autoload
-
-Via Cargo directly from GitHub:
-
-```sh
-cargo install --locked --git https://github.com/DavidTelenko/media-overlay
-media-overlay setup
+```text
+media-ctl/
+├── Cargo.toml
+├── justfile                    # Cross-platform task runner (dev, install, uninstall, check)
+├── crates/
+│   ├── media-core/             # Domain types, PlayerId/PlayerSelector, Timeline interpolation, traits
+│   ├── media-linux-mpris/      # Linux MPRIS v2 D-Bus + PipeWire/pactl volume backend
+│   ├── media-win-smtc/         # Windows GSMTC/SMTC worker thread + HWND interop publisher
+│   ├── media-gpui-overlay/     # Decoupled GPUI overlay crate (independent of zbus/windows-rs)
+│   └── media-ctl/              # playerctl-compatible CLI + GPUI overlay invocator
+└── scripts/
+    ├── linux/{dev,install,uninstall}.sh
+    ├── windows/{dev,install,uninstall}.ps1
+    └── env/{kde,gnome}.sh
 ```
 
-Or from a local clone:
+Capabilities not supported by Windows SMTC/GSMTC (such as per-player `volume`) are stripped at **compile time** via Cargo features (`volume`) and `#[cfg(...)]`—no runtime `NotSupported` stubs.
+
+## CLI Usage
+
+One-shot `playerctl`-compatible verbs are always non-blocking (unless `-F`/`--follow` is passed):
 
 ```sh
-./scripts/install.sh
+media-ctl list                         # list active players (or -l / --list-all)
+media-ctl status                       # Playing | Paused | Stopped
+media-ctl status -f "{{ artist }} - {{ title }} [{{ status }}]" -F
+media-ctl metadata [KEY]               # track metadata or single key
+media-ctl play | pause | play-pause | toggle | stop
+media-ctl next | previous | prev
+media-ctl position [5+ | 5- | 30]      # print or seek playback position
+media-ctl seek +5 | -5 | 45
+media-ctl shuffle [On | Off | Toggle]
+media-ctl loop [None | Track | Playlist]
+media-ctl volume [0.5 | 0.1+ | 0.1- | +5%]   # Linux builds with `volume` feature only
 ```
 
-`media-overlay setup` detects your desktop environment, runs its embedded environment setup procedure (`scripts/env/kde.sh` on KDE Plasma, `scripts/env/gnome.sh` on GNOME), dynamically generates `~/.config/systemd/user/media-overlay.service` pointing to the active binary path, seeds `~/.config/media-overlay/config.toml` if absent, and enables + starts the service on `graphical-session.target`.
+Player selection flags: `-p, --player <LIST>`, `-i, --ignore-player <LIST>`, `-a, --all-players`, `-f, --format <TEMPLATE>`, `-F, --follow`.
 
-### Local Development
-
-For fast local iteration without pushing to GitHub:
+### GPUI Overlay Invocator
 
 ```sh
-./scripts/dev.sh
+media-ctl overlay                      # toggle overlay (or launch standalone if daemon isn't running)
+media-ctl --overlay                    # shorthand for `media-ctl overlay`
+media-ctl overlay show | hide | toggle | daemon | standalone
+media-ctl daemon                       # run pre-warmed GPUI overlay daemon
 ```
 
-This installs the local working tree using Cargo's `fast-dev` profile (`opt-level = 1`, incremental, no LTO) and re-runs `media-overlay setup` to ensure the systemd unit references the current binary and restarts the live daemon immediately. Run `./scripts/install.sh` for a full optimized release build.
+## Installation & Development
 
-### Uninstall
+Using [`just`](https://github.com/casey/just) (dispatches automatically to Linux `.sh` or Windows `.ps1` scripts):
 
 ```sh
-media-overlay uninstall
-# or from a local clone:
-./scripts/uninstall.sh
+just dev        # fast-dev build & reload (Linux: overlay+volume; Windows: overlay only)
+just install    # release build + user daemon / logon startup (--no-daemon / -NoDaemon to skip daemon)
+just uninstall  # stop daemon, remove startup registration, delete binary
+just check      # feature-matrix cargo check, clippy -D warnings, and tests
 ```
 
-Stops and disables `media-overlay.service`, removes the systemd unit, runs desktop-environment cleanup scripts (KDE global shortcuts + KWin rules, GNOME custom keybindings), cleans up runtime sockets, and uninstalls the binary via `cargo uninstall media-overlay`.
+Or run platform scripts directly:
+
+- **Linux:** `./scripts/linux/dev.sh` (or `./scripts/dev.sh`), `./scripts/linux/install.sh [--no-daemon]`, `./scripts/linux/uninstall.sh`
+- **Windows:** `.\scripts\windows\dev.ps1`, `.\scripts\windows\install.ps1 [-NoDaemon]`, `.\scripts\windows\uninstall.ps1`
 
 ## Configuration
 
-Edit `~/.config/media-overlay/config.toml` (see [`config.example.toml`](config.example.toml)):
-
-```toml
-theme = "gruvbox" # "gruvbox" or "midnight"
-volume_step = 5
-seek_step_secs = 5
-
-[keybindings]
-toggle_overlay = "Alt+M"
-play_pause = "Alt+P"
-next = "Alt+N"
-previous = "Alt+Shift+N"
-seek_forward = "Alt+."
-seek_backward = "Alt+,"
-volume_up = "Alt+V"
-volume_down = "Alt+Shift+V"
-next_source = "Alt+Shift+."
-previous_source = "Alt+Shift+,"
-reload_config = "Alt+R"
-
-# Optional per-color overrides (#RRGGBB or #RRGGBBAA):
-# [colors]
-# bg = "#282828f5"
-# accent = "#fabd2fff"
-```
-
-Press `Alt+R` while the overlay is open (or run `media-overlay reload`) to apply changes immediately.
-
-## CLI & Benchmarks
-
-```sh
-media-overlay toggle        # toggle overlay
-media-overlay play-pause    # play/pause saved source
-media-overlay next          # next track
-media-overlay prev          # previous track
-media-overlay seek-forward  # +5s
-media-overlay seek-backward # -5s
-media-overlay volume-up     # +5% on saved input
-media-overlay volume-down   # -5% on saved input
-media-overlay next-source   # switch to next active source
-media-overlay prev-source   # switch to previous active source
-media-overlay reload        # reload config.toml live
-media-overlay bench 30      # run built-in latency benchmarks
-```
+Config is loaded from `~/.config/media-ctl/config.toml` on Linux (falling back to `~/.config/media-overlay/config.toml` if present) and `%APPDATA%\media-ctl\config.toml` on Windows. See [`config.example.toml`](config.example.toml).

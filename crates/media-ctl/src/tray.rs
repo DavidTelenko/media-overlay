@@ -1,12 +1,10 @@
 use async_channel::Sender;
 use ksni::menu::StandardItem;
 use ksni::{Category, Icon, MenuItem, Tray, TrayMethods};
+use media_gpui_overlay::OverlayCommand;
 
-use crate::ipc::DaemonCommand;
-
-/// StatusNotifierItem tray icon exposing the most common daemon actions.
 struct OverlayTray {
-    tx: Sender<DaemonCommand>,
+    tx: Sender<OverlayCommand>,
 }
 
 fn menu_entry(
@@ -23,30 +21,28 @@ fn menu_entry(
     .into()
 }
 
-fn send(tray: &OverlayTray, cmd: DaemonCommand) {
+fn send(tray: &OverlayTray, cmd: OverlayCommand) {
     let _ = tray.tx.try_send(cmd);
 }
 
 impl Tray for OverlayTray {
     fn id(&self) -> String {
-        "media-overlay".into()
+        "media-ctl".into()
     }
 
     fn title(&self) -> String {
         "Media Overlay".into()
     }
 
-    // Themed monochrome icon, recolored by the shell for light/dark panels.
     fn icon_name(&self) -> String {
         "media-overlay-symbolic".into()
     }
 
-    // Fallback when the host cannot resolve the themed icon.
     fn icon_pixmap(&self) -> Vec<Icon> {
         [
-            (22, &include_bytes!("../assets/tray-22.argb")[..]),
-            (32, &include_bytes!("../assets/tray-32.argb")[..]),
-            (64, &include_bytes!("../assets/tray-64.argb")[..]),
+            (22, &include_bytes!("../../../assets/tray-22.argb")[..]),
+            (32, &include_bytes!("../../../assets/tray-32.argb")[..]),
+            (64, &include_bytes!("../../../assets/tray-64.argb")[..]),
         ]
         .into_iter()
         .map(|(size, data)| Icon {
@@ -62,16 +58,16 @@ impl Tray for OverlayTray {
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {
-        send(self, DaemonCommand::ToggleOverlay);
+        send(self, OverlayCommand::ToggleOverlay);
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
         vec![
             menu_entry("Show overlay", "view-list-symbolic", |t| {
-                send(t, DaemonCommand::ShowOverlay)
+                send(t, OverlayCommand::ShowOverlay)
             }),
             menu_entry("Play / Pause", "media-playback-start-symbolic", |t| {
-                send(t, DaemonCommand::PlayPause)
+                send(t, OverlayCommand::PlayPause)
             }),
             MenuItem::Separator,
             menu_entry("Quit", "application-exit-symbolic", |_| {
@@ -82,12 +78,12 @@ impl Tray for OverlayTray {
 }
 
 /// Spawns the tray on a background thread; failures (no tray host) are non-fatal.
-pub fn spawn_tray(tx: Sender<DaemonCommand>) {
+pub fn spawn_tray(tx: Sender<OverlayCommand>) {
     std::thread::spawn(move || {
         async_io::block_on(async move {
             match (OverlayTray { tx }).spawn().await {
                 Ok(_handle) => std::future::pending::<()>().await,
-                Err(err) => eprintln!("[media-overlay] tray unavailable: {err}"),
+                Err(err) => eprintln!("[media-ctl] tray unavailable: {err}"),
             }
         });
     });

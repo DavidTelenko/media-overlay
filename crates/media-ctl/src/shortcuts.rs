@@ -4,11 +4,9 @@ use std::thread;
 use anyhow::{Context, Result};
 use async_channel::{Receiver, Sender};
 use futures_lite::StreamExt;
+use media_gpui_overlay::{OverlayCommand, ResolvedKeybindings};
 use zbus::zvariant::OwnedObjectPath;
 use zbus::{Connection, proxy};
-
-use crate::config::ResolvedKeybindings;
-use crate::ipc::DaemonCommand;
 
 const COMPONENT_UNIQUE: &str = "media-overlay";
 const COMPONENT_FRIENDLY: &str = "Media Overlay";
@@ -29,7 +27,9 @@ enum ShortcutKind {
     PrevTrack,
     SeekForward,
     SeekBackward,
+    #[cfg(feature = "volume")]
     VolumeUp,
+    #[cfg(feature = "volume")]
     VolumeDown,
     NextSource,
     PrevSource,
@@ -37,18 +37,37 @@ enum ShortcutKind {
 }
 
 impl ShortcutKind {
-    fn to_command(self) -> DaemonCommand {
+    fn to_command(self) -> OverlayCommand {
         match self {
-            Self::PlayPause => DaemonCommand::PlayPause,
-            Self::NextTrack => DaemonCommand::NextTrack,
-            Self::PrevTrack => DaemonCommand::PrevTrack,
-            Self::SeekForward => DaemonCommand::SeekForward,
-            Self::SeekBackward => DaemonCommand::SeekBackward,
-            Self::VolumeUp => DaemonCommand::VolumeUp,
-            Self::VolumeDown => DaemonCommand::VolumeDown,
-            Self::NextSource => DaemonCommand::NextSource,
-            Self::PrevSource => DaemonCommand::PrevSource,
-            Self::ToggleOverlay => DaemonCommand::ToggleOverlay,
+            Self::PlayPause => OverlayCommand::PlayPause,
+            Self::NextTrack => OverlayCommand::NextTrack,
+            Self::PrevTrack => OverlayCommand::PrevTrack,
+            Self::SeekForward => OverlayCommand::SeekForward,
+            Self::SeekBackward => OverlayCommand::SeekBackward,
+            #[cfg(feature = "volume")]
+            Self::VolumeUp => OverlayCommand::VolumeUp,
+            #[cfg(feature = "volume")]
+            Self::VolumeDown => OverlayCommand::VolumeDown,
+            Self::NextSource => OverlayCommand::NextSource,
+            Self::PrevSource => OverlayCommand::PrevSource,
+            Self::ToggleOverlay => OverlayCommand::ToggleOverlay,
+        }
+    }
+
+    fn gnome_subcommand(self) -> &'static str {
+        match self {
+            Self::PlayPause => "overlay play-pause",
+            Self::NextTrack => "overlay next",
+            Self::PrevTrack => "overlay prev",
+            Self::SeekForward => "overlay seek-forward",
+            Self::SeekBackward => "overlay seek-backward",
+            #[cfg(feature = "volume")]
+            Self::VolumeUp => "overlay volume-up",
+            #[cfg(feature = "volume")]
+            Self::VolumeDown => "overlay volume-down",
+            Self::NextSource => "overlay next-source",
+            Self::PrevSource => "overlay prev-source",
+            Self::ToggleOverlay => "overlay toggle",
         }
     }
 }
@@ -105,6 +124,7 @@ fn build_specs(kb: &ResolvedKeybindings) -> Vec<ShortcutSpec> {
             kind: ShortcutKind::SeekBackward,
             allow_repeat: true,
         },
+        #[cfg(feature = "volume")]
         ShortcutSpec {
             action_unique: "volume-up",
             action_friendly: "Selected Media Volume Up",
@@ -113,6 +133,7 @@ fn build_specs(kb: &ResolvedKeybindings) -> Vec<ShortcutSpec> {
             kind: ShortcutKind::VolumeUp,
             allow_repeat: true,
         },
+        #[cfg(feature = "volume")]
         ShortcutSpec {
             action_unique: "volume-down",
             action_friendly: "Selected Media Volume Down",
@@ -209,12 +230,12 @@ trait KGlobalAccelComponent {
 }
 
 pub fn spawn_global_shortcuts(
-    tx: Sender<DaemonCommand>,
+    tx: Sender<OverlayCommand>,
     initial_kb: ResolvedKeybindings,
     reload_rx: Receiver<ResolvedKeybindings>,
 ) {
     let _ = thread::Builder::new()
-        .name("media-overlay-shortcuts".into())
+        .name("media-ctl-shortcuts".into())
         .spawn(move || {
             async_io::block_on(async move {
                 if let Err(kga_err) =
@@ -224,13 +245,11 @@ pub fn spawn_global_shortcuts(
                         if let Err(gnome_err) =
                             run_gnome_shortcuts_loop(initial_kb, reload_rx).await
                         {
-                            eprintln!(
-                                "[media-overlay] GNOME global shortcuts failed: {gnome_err:#}"
-                            );
+                            eprintln!("[media-ctl] GNOME global shortcuts failed: {gnome_err:#}");
                         }
                         return;
                     }
-                    eprintln!("[media-overlay] global shortcuts unavailable: {kga_err:#}");
+                    eprintln!("[media-ctl] global shortcuts unavailable: {kga_err:#}");
                 }
             });
         });
@@ -246,8 +265,6 @@ fn action_id_for(spec: &ShortcutSpec) -> Vec<String> {
 }
 
 async fn apply_specs(kga: &KGlobalAccelProxy<'_>, specs: &[ShortcutSpec]) -> Result<()> {
-    // Clear existing bindings for our actions first so swapping or reassigning
-    // keys between media-overlay actions on live reload cannot self-conflict.
     for spec in specs {
         let action_id = action_id_for(spec);
         kga.do_register(action_id.clone()).await?;
@@ -268,12 +285,7 @@ async fn apply_specs(kga: &KGlobalAccelProxy<'_>, specs: &[ShortcutSpec]) -> Res
                     ];
                     if let Err(err) = kga.set_foreign_shortcut(foreign_id, vec![]).await {
                         eprintln!(
-                            "[media-overlay] failed to unbind conflicting shortcut {comp_unique}/{unique}: {err}"
-                        );
-                    } else {
-                        eprintln!(
-                            "[media-overlay] overrode conflicting shortcut {comp_unique}/{unique} for {}",
-                            spec.action_unique
+                            "[media-ctl] failed to unbind conflicting shortcut {comp_unique}/{unique}: {err}"
                         );
                     }
                 }
@@ -286,13 +298,8 @@ async fn apply_specs(kga: &KGlobalAccelProxy<'_>, specs: &[ShortcutSpec]) -> Res
             .await?;
         if assigned.is_empty() || assigned == [0] {
             eprintln!(
-                "[media-overlay] warning: global shortcut {} failed to bind key {:#x} (assigned {:?})",
-                spec.action_unique, spec.key, assigned
-            );
-        } else {
-            eprintln!(
-                "[media-overlay] registered global shortcut {} -> {:?}",
-                spec.action_unique, assigned
+                "[media-ctl] warning: global shortcut {} failed to bind key {:#x}",
+                spec.action_unique, spec.key
             );
         }
     }
@@ -300,7 +307,7 @@ async fn apply_specs(kga: &KGlobalAccelProxy<'_>, specs: &[ShortcutSpec]) -> Res
 }
 
 async fn run_kglobalaccel_loop(
-    tx: Sender<DaemonCommand>,
+    tx: Sender<OverlayCommand>,
     initial_kb: ResolvedKeybindings,
     reload_rx: Receiver<ResolvedKeybindings>,
 ) -> Result<()> {
@@ -355,7 +362,7 @@ async fn run_kglobalaccel_loop(
             Event::Reload(new_kb) => {
                 specs = build_specs(&new_kb);
                 if let Err(err) = apply_specs(&kga, &specs).await {
-                    eprintln!("[media-overlay] failed to rebind global shortcuts: {err:#}");
+                    eprintln!("[media-ctl] failed to rebind global shortcuts: {err:#}");
                 }
             }
             Event::Pressed(action) => {
@@ -391,7 +398,7 @@ fn current_exe_command() -> String {
         .ok()
         .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
         .and_then(|p| p.to_str().map(ToOwned::to_owned))
-        .unwrap_or_else(|| "media-overlay".to_string())
+        .unwrap_or_else(|| "media-ctl".to_string())
 }
 
 fn read_gnome_custom_paths() -> Result<Vec<String>> {
@@ -489,14 +496,11 @@ fn apply_gnome_specs(specs: &[ShortcutSpec]) -> Result<()> {
 
     let mut managed_paths = Vec::with_capacity(specs.len());
     for spec in specs {
-        let Some(wire_cmd) = spec.kind.to_command().to_wire() else {
-            continue;
-        };
         let norm = normalize_gtk_accel(&spec.gtk_accel);
         for (foreign_path, foreign_norm) in &foreign_bindings {
             if foreign_norm == &norm {
                 eprintln!(
-                    "[media-overlay] warning: GNOME custom shortcut {foreign_path} also binds '{}' (may shadow '{}')",
+                    "[media-ctl] warning: GNOME custom shortcut {foreign_path} also binds '{}' (may shadow '{}')",
                     spec.gtk_accel, spec.action_unique
                 );
             }
@@ -504,7 +508,7 @@ fn apply_gnome_specs(specs: &[ShortcutSpec]) -> Result<()> {
 
         let path = format!("{GNOME_CUSTOM_PATH_PREFIX}{}/", spec.action_unique);
         let schema = format!("{GNOME_CUSTOM_KEYBINDING_SCHEMA}:{path}");
-        let command = format!("{exe} {wire_cmd}");
+        let command = format!("{exe} {}", spec.kind.gnome_subcommand());
 
         for (key, value) in [
             ("name", spec.action_friendly),
@@ -525,10 +529,6 @@ fn apply_gnome_specs(specs: &[ShortcutSpec]) -> Result<()> {
     let mut all_paths = preserved;
     all_paths.extend(managed_paths);
     write_gnome_custom_paths(&all_paths)?;
-    eprintln!(
-        "[media-overlay] registered {} GNOME global shortcuts via gsettings",
-        specs.len()
-    );
     Ok(())
 }
 
@@ -542,7 +542,7 @@ async fn run_gnome_shortcuts_loop(
     while let Ok(new_kb) = reload_rx.recv().await {
         let specs = build_specs(&new_kb);
         if let Err(err) = apply_gnome_specs(&specs) {
-            eprintln!("[media-overlay] failed to rebind GNOME global shortcuts: {err:#}");
+            eprintln!("[media-ctl] failed to rebind GNOME global shortcuts: {err:#}");
         }
     }
     Ok(())
@@ -590,6 +590,7 @@ fn format_gsettings_str_list(items: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use media_gpui_overlay::parse_keybinding;
 
     #[test]
     fn parses_and_formats_gsettings_string_lists() {
@@ -621,17 +622,19 @@ mod tests {
     #[test]
     fn build_specs_includes_source_cycling_shortcuts() {
         let kb = ResolvedKeybindings {
-            toggle_overlay: crate::config::parse_keybinding("Alt+M").unwrap(),
-            play_pause: crate::config::parse_keybinding("Alt+P").unwrap(),
-            next: crate::config::parse_keybinding("Alt+N").unwrap(),
-            previous: crate::config::parse_keybinding("Alt+Shift+N").unwrap(),
-            seek_forward: crate::config::parse_keybinding("Alt+.").unwrap(),
-            seek_backward: crate::config::parse_keybinding("Alt+,").unwrap(),
-            volume_up: crate::config::parse_keybinding("Alt+V").unwrap(),
-            volume_down: crate::config::parse_keybinding("Alt+Shift+V").unwrap(),
-            next_source: crate::config::parse_keybinding("Alt+Shift+.").unwrap(),
-            previous_source: crate::config::parse_keybinding("Alt+Shift+,").unwrap(),
-            reload_config: crate::config::parse_keybinding("Alt+R").unwrap(),
+            toggle_overlay: parse_keybinding("Alt+M").unwrap(),
+            play_pause: parse_keybinding("Alt+P").unwrap(),
+            next: parse_keybinding("Alt+N").unwrap(),
+            previous: parse_keybinding("Alt+Shift+N").unwrap(),
+            seek_forward: parse_keybinding("Alt+.").unwrap(),
+            seek_backward: parse_keybinding("Alt+,").unwrap(),
+            #[cfg(feature = "volume")]
+            volume_up: parse_keybinding("Alt+V").unwrap(),
+            #[cfg(feature = "volume")]
+            volume_down: parse_keybinding("Alt+Shift+V").unwrap(),
+            next_source: parse_keybinding("Alt+Shift+.").unwrap(),
+            previous_source: parse_keybinding("Alt+Shift+,").unwrap(),
+            reload_config: parse_keybinding("Alt+R").unwrap(),
         };
         let specs = build_specs(&kb);
         let next_src = specs

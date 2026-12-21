@@ -3155,20 +3155,63 @@ dependencies = [
 ]
 
 [[package]]
-name = "media-overlay"
-version = "0.1.0"
+name = "media-core"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "serde",
+]
+
+[[package]]
+name = "media-ctl"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-channel 2.5.0",
  "async-io",
  "clap",
  "futures-lite 2.7.0",
- "gpui",
  "ksni",
+ "media-core",
+ "media-gpui-overlay",
+ "media-linux-mpris",
+ "media-win-smtc",
+ "zbus",
+]
+
+[[package]]
+name = "media-gpui-overlay"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "async-channel 2.5.0",
+ "gpui",
+ "media-core",
+ "serde",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "media-linux-mpris"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "async-io",
+ "futures-lite 2.7.0",
+ "media-core",
  "serde",
  "serde_json",
- "toml 0.8.23",
  "zbus",
+]
+
+[[package]]
+name = "media-win-smtc"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "media-core",
+ "windows",
+ "windows-core",
 ]
 
 [[package]]

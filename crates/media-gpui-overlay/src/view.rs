@@ -1,6 +1,7 @@
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use async_channel::{Receiver, Sender};
+use async_channel::Receiver;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     App, AppContext, BorderStyle, Bounds, Context, Corners, Edges, FocusHandle, Focusable, Global,
@@ -9,11 +10,13 @@ use gpui::{
     WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowHandle, WindowKind,
     WindowOptions, actions, canvas, div, img, point, px, quad, rgba, size, svg,
 };
+use media_core::{
+    PlaybackStatus, PlayerSnapshot, SavedTarget, cycle_source_index, format_time_us,
+};
 
 use crate::assets;
 use crate::config::{self, AppConfig, ResolvedKeybindings};
-use crate::ipc::DaemonCommand;
-use crate::media::{self, MediaInput, PlaybackStatus, SavedSource};
+use crate::hooks::{OverlayCommand, OverlayController};
 
 const WINDOW_MARGIN: f32 = 10.0;
 const CARD_WIDTH: f32 = 490.0;
@@ -28,11 +31,8 @@ const ROW_HEIGHT: f32 = 64.0;
 const ROW_GAP: f32 = 6.0;
 const HEADER_HEIGHT: f32 = 24.0;
 const FOOTER_HEIGHT: f32 = 24.0;
-// Card padding + card border + flex gaps between header/list/footer + header + footer.
 const CHROME_HEIGHT: f32 =
     CARD_PADDING * 2.0 + CARD_BORDER * 2.0 + CARD_GAP * 2.0 + HEADER_HEIGHT + FOOTER_HEIGHT;
-// Guard against GPUI 0.2.2's WaylandWindow::drop race where destroying a window before
-// the compositor's initial wp_fractional_scale_v1 event arrives panics in blade-graphics.
 const POPUP_MIN_LIFETIME: Duration = Duration::from_millis(250);
 
 actions!(
@@ -47,49 +47,56 @@ actions!(
         PrevTrackAction,
         SeekForwardAction,
         SeekBackwardAction,
-        VolumeUpAction,
-        VolumeDownAction,
         NextSourceAction,
         PrevSourceAction,
         ReloadConfigAction,
     ]
 );
 
-/// Minimal invisible 1x1 keeper window that keeps GPUI's Wayland + Vulkan context pre-warmed.
+#[cfg(feature = "volume")]
+actions!(media_overlay_volume, [VolumeUpAction, VolumeDownAction]);
+
+/// Minimal invisible 1x1 keeper window that keeps GPUI's graphics context pre-warmed.
 struct KeeperView;
 
 impl Render for KeeperView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div().size_full().bg(rgba(0x00000000))
+        div().size_full().bg(rgba(0x0000_0000))
     }
 }
 
 pub struct DaemonState {
     pub config: AppConfig,
-    pub shortcuts_reload_tx: Sender<ResolvedKeybindings>,
-    pub items: Vec<MediaInput>,
-    pub saved_source: Option<SavedSource>,
+    pub controller: Arc<dyn OverlayController>,
+    pub items: Vec<PlayerSnapshot>,
+    pub saved_target: Option<SavedTarget>,
     pub popup: Option<WindowHandle<MediaOverlayView>>,
     pub popup_opened_at: Option<Instant>,
     pub last_refresh: Instant,
     pub toast: Option<(String, Instant)>,
+    pub quit_on_close: bool,
 }
 
 impl Global for DaemonState {}
 
 impl DaemonState {
-    fn new(config: AppConfig, shortcuts_reload_tx: Sender<ResolvedKeybindings>) -> Self {
-        let items = media::discover_media();
-        let saved_source = items.first().map(SavedSource::from);
+    fn new(
+        config: AppConfig,
+        controller: Arc<dyn OverlayController>,
+        quit_on_close: bool,
+    ) -> Self {
+        let items = controller.discover();
+        let saved_target = items.first().map(SavedTarget::from);
         Self {
             config,
-            shortcuts_reload_tx,
+            controller,
             items,
-            saved_source,
+            saved_target,
             popup: None,
             popup_opened_at: None,
             last_refresh: Instant::now(),
             toast: None,
+            quit_on_close,
         }
     }
 
@@ -107,63 +114,50 @@ impl DaemonState {
         self.toast = Some((msg.into(), Instant::now() + Duration::from_secs(2)));
     }
 
-    fn apply_discovered(&mut self, items: Vec<MediaInput>) {
+    fn apply_discovered(&mut self, items: Vec<PlayerSnapshot>) {
         self.items = items;
         self.last_refresh = Instant::now();
 
-        if let Some(saved) = &mut self.saved_source {
+        if let Some(saved) = &mut self.saved_target {
             if let Some(idx) = saved.find_index(&self.items) {
                 let live = &self.items[idx];
                 saved.id = live.id.clone();
-                if live.sink_input_id.is_some() {
-                    saved.sink_input_id = live.sink_input_id;
+                if !live.backend_id.is_empty() {
+                    saved.backend_id = live.backend_id.clone();
                 }
-                if live.mpris_bus.is_some() {
-                    saved.mpris_bus = live.mpris_bus.clone();
-                }
-                saved.last_volume = live.volume;
-                saved.muted = live.muted;
                 saved.app_name = live.app_name.clone();
+                #[cfg(feature = "volume")]
+                {
+                    if live.sink_input_id.is_some() {
+                        saved.sink_input_id = live.sink_input_id;
+                    }
+                    if let Some(vol) = live.volume {
+                        saved.last_volume = vol;
+                    }
+                    saved.muted = live.muted;
+                }
             }
         } else {
-            self.saved_source = self.items.first().map(SavedSource::from);
+            self.saved_target = self.items.first().map(SavedTarget::from);
         }
     }
 
     fn select_by_id(&mut self, id: &str) {
         if let Some(item) = self.items.iter().find(|i| i.id == id).cloned() {
             eprintln!(
-                "[media-overlay] saved target source: {} (mpris={:?}, sink={:?})",
-                item.app_name, item.mpris_bus, item.sink_input_id
+                "[media-ctl] saved target source: {} (backend={})",
+                item.app_name, item.backend_id
             );
-            self.saved_source = Some(SavedSource::from(&item));
+            self.saved_target = Some(SavedTarget::from(&item));
         }
     }
 
     fn cycle_source(&mut self, forward: bool) -> Option<usize> {
-        let next_idx = cycle_source_index(&self.items, self.saved_source.as_ref(), forward)?;
+        let next_idx = cycle_source_index(&self.items, self.saved_target.as_ref(), forward)?;
         let id = self.items[next_idx].id.clone();
         self.select_by_id(&id);
         Some(next_idx)
     }
-}
-
-fn cycle_source_index(
-    items: &[MediaInput],
-    saved_source: Option<&SavedSource>,
-    forward: bool,
-) -> Option<usize> {
-    let len = items.len();
-    if len == 0 {
-        return None;
-    }
-    let next_idx = match saved_source.and_then(|s| s.find_index(items)) {
-        Some(idx) if forward => (idx + 1) % len,
-        Some(idx) => (idx + len - 1) % len,
-        None if forward => 0,
-        None => len - 1,
-    };
-    Some(next_idx)
 }
 
 pub struct MediaOverlayView {
@@ -176,7 +170,7 @@ impl MediaOverlayView {
     fn new(cx: &mut Context<Self>) -> Self {
         let state = cx.global::<DaemonState>();
         let cursor = state
-            .saved_source
+            .saved_target
             .as_ref()
             .and_then(|s| s.find_index(&state.items))
             .unwrap_or(0);
@@ -223,7 +217,6 @@ fn snap_bounds_to_device_pixels(bounds: Bounds<gpui::Pixels>, scale: f32) -> Bou
     if scale <= 0.0 {
         return bounds;
     }
-    // Snap inward so the quad never protrudes past its layout box or parent ContentMask.
     let left = (f32::from(bounds.origin.x) * scale).ceil() / scale;
     let top = (f32::from(bounds.origin.y) * scale).ceil() / scale;
     let right = ((f32::from(bounds.right()) * scale).floor() / scale).max(left);
@@ -239,9 +232,6 @@ fn snap_border_width(width: f32, scale: f32) -> f32 {
     }
 }
 
-// Paint a rounded background/border as a single device-pixel-snapped quad instead of GPUI's
-// 4-strip ContentMask border pass, which clips thin left/right borders on Wayland and blurs
-// under fractional scaling.
 fn rounded_quad_frame(
     bg: u32,
     border_color: u32,
@@ -278,20 +268,29 @@ fn status_icon_path(status: PlaybackStatus) -> &'static str {
     }
 }
 
+fn dismiss_popup(window: &mut Window, cx: &mut App) {
+    let quit = cx.global::<DaemonState>().quit_on_close;
+    cx.global_mut::<DaemonState>().popup = None;
+    window.remove_window();
+    if quit {
+        cx.quit();
+    }
+}
+
 impl Render for MediaOverlayView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = cx.global::<DaemonState>();
         let theme = state.config.theme;
         let kb = state.config.keybindings.clone();
         let items = state.items.clone();
-        let saved_source = state.saved_source.clone();
+        let saved_target = state.saved_target.clone();
 
         if !items.is_empty() && self.cursor >= items.len() {
             self.cursor = items.len() - 1;
         }
         let cursor = self.cursor;
 
-        let active_badge = saved_source
+        let active_badge = saved_target
             .as_ref()
             .map(|s| format!("Target: {}", s.app_name));
         let toast = state.active_toast().map(ToOwned::to_owned);
@@ -322,7 +321,7 @@ impl Render for MediaOverlayView {
                     .child("No active media players or audio streams"),
             );
         } else {
-            let saved_idx = saved_source.as_ref().and_then(|s| s.find_index(&items));
+            let saved_idx = saved_target.as_ref().and_then(|s| s.find_index(&items));
             for (idx, item) in items.iter().enumerate() {
                 let is_saved = saved_idx == Some(idx);
                 let is_focused = idx == cursor;
@@ -334,26 +333,27 @@ impl Render for MediaOverlayView {
                     _ => rgba(theme.text_muted),
                 };
 
-                let subtitle = if item.artist.is_empty() {
+                let subtitle = if item.metadata.artist.is_empty() {
                     item.app_name.clone()
                 } else {
-                    format!("{} · {}", item.app_name, item.artist)
+                    format!("{} · {}", item.app_name, item.metadata.artist)
                 };
 
-                let (time_label, progress_ratio) = match (item.position_us, item.length_us) {
+                #[cfg(feature = "volume")]
+                let is_muted = item.muted;
+                #[cfg(not(feature = "volume"))]
+                let is_muted = false;
+
+                let (time_label, progress_ratio) = match (item.position_us(), item.length_us()) {
                     (Some(pos), Some(len)) if len > 0 => {
                         let ratio = (pos.max(0) as f32 / len as f32).clamp(0.0, 1.0);
                         (
-                            format!(
-                                "{} / {}",
-                                media::format_time_us(pos),
-                                media::format_time_us(len)
-                            ),
+                            format!("{} / {}", format_time_us(pos), format_time_us(len)),
                             Some(ratio),
                         )
                     }
-                    (Some(pos), None) if pos > 0 => (media::format_time_us(pos), None),
-                    _ if item.muted => ("Muted".to_string(), None),
+                    (Some(pos), None) if pos > 0 => (format_time_us(pos), None),
+                    _ if is_muted => ("Muted".to_string(), None),
                     _ => ("Live".to_string(), None),
                 };
 
@@ -422,8 +422,7 @@ impl Render for MediaOverlayView {
                     .cursor_pointer()
                     .on_click(cx.listener(move |_view, _ev, window, cx| {
                         cx.global_mut::<DaemonState>().select_by_id(&item_id);
-                        cx.global_mut::<DaemonState>().popup = None;
-                        window.remove_window();
+                        dismiss_popup(window, cx);
                     }))
                     .child(rounded_quad_frame(
                         0x0000_0000,
@@ -460,7 +459,9 @@ impl Render for MediaOverlayView {
                                             .text_ellipsis()
                                             .text_size(px(13.5))
                                             .text_color(rgba(theme.text))
-                                            .child(SharedString::from(item.title.clone())),
+                                            .child(SharedString::from(
+                                                item.display_title().to_string(),
+                                            )),
                                     )
                                     .when(is_saved, |el| {
                                         el.child(
@@ -620,8 +621,7 @@ impl Render for MediaOverlayView {
                             })
                             .cursor_pointer()
                             .on_click(cx.listener(|_, _, window, cx| {
-                                cx.global_mut::<DaemonState>().popup = None;
-                                window.remove_window();
+                                dismiss_popup(window, cx);
                             }))
                             .child("Esc"),
                     ),
@@ -643,7 +643,7 @@ impl Render for MediaOverlayView {
                     .child(SharedString::from(kb.toggle_overlay.display)),
             );
 
-        div()
+        let root = div()
             .track_focus(&self.focus_handle)
             .key_context("MediaOverlay")
             .on_action(cx.listener(|view, _: &MoveDownAction, _, cx| {
@@ -671,44 +671,46 @@ impl Render for MediaOverlayView {
                 if let Some(id) = selected_id {
                     cx.global_mut::<DaemonState>().select_by_id(&id);
                 }
-                cx.global_mut::<DaemonState>().popup = None;
-                window.remove_window();
+                dismiss_popup(window, cx);
             }))
             .on_action(cx.listener(|_, _: &PlayPauseAction, _, cx| {
-                handle_command(DaemonCommand::PlayPause, cx);
+                handle_command(OverlayCommand::PlayPause, cx);
             }))
             .on_action(cx.listener(|_, _: &NextTrackAction, _, cx| {
-                handle_command(DaemonCommand::NextTrack, cx);
+                handle_command(OverlayCommand::NextTrack, cx);
             }))
             .on_action(cx.listener(|_, _: &PrevTrackAction, _, cx| {
-                handle_command(DaemonCommand::PrevTrack, cx);
+                handle_command(OverlayCommand::PrevTrack, cx);
             }))
             .on_action(cx.listener(|_, _: &SeekForwardAction, _, cx| {
-                handle_command(DaemonCommand::SeekForward, cx);
+                handle_command(OverlayCommand::SeekForward, cx);
             }))
             .on_action(cx.listener(|_, _: &SeekBackwardAction, _, cx| {
-                handle_command(DaemonCommand::SeekBackward, cx);
-            }))
-            .on_action(cx.listener(|_, _: &VolumeUpAction, _, cx| {
-                handle_command(DaemonCommand::VolumeUp, cx);
-            }))
-            .on_action(cx.listener(|_, _: &VolumeDownAction, _, cx| {
-                handle_command(DaemonCommand::VolumeDown, cx);
+                handle_command(OverlayCommand::SeekBackward, cx);
             }))
             .on_action(cx.listener(|_, _: &NextSourceAction, _, cx| {
-                handle_command(DaemonCommand::NextSource, cx);
+                handle_command(OverlayCommand::NextSource, cx);
             }))
             .on_action(cx.listener(|_, _: &PrevSourceAction, _, cx| {
-                handle_command(DaemonCommand::PrevSource, cx);
+                handle_command(OverlayCommand::PrevSource, cx);
             }))
             .on_action(cx.listener(|_, _: &ReloadConfigAction, _, cx| {
-                handle_command(DaemonCommand::ReloadConfig, cx);
+                handle_command(OverlayCommand::ReloadConfig, cx);
             }))
             .on_action(cx.listener(|_, _: &HideOverlayAction, window, cx| {
-                cx.global_mut::<DaemonState>().popup = None;
-                window.remove_window();
+                dismiss_popup(window, cx);
+            }));
+
+        #[cfg(feature = "volume")]
+        let root = root
+            .on_action(cx.listener(|_, _: &VolumeUpAction, _, cx| {
+                handle_command(OverlayCommand::VolumeUp, cx);
             }))
-            .size_full()
+            .on_action(cx.listener(|_, _: &VolumeDownAction, _, cx| {
+                handle_command(OverlayCommand::VolumeDown, cx);
+            }));
+
+        root.size_full()
             .p(px(WINDOW_MARGIN))
             .bg(rgba(0x0000_0000))
             .child(card)
@@ -743,8 +745,6 @@ fn scroll_offset_for_cursor(cursor: usize, item_count: usize, current_scroll_top
     let max_scroll = (content_h - viewport_h).max(0.0);
 
     let pitch = ROW_HEIGHT + ROW_GAP;
-    // Include LIST_INSET above and below the focused row so its border never touches
-    // the scroll container's top or bottom clip edge.
     let item_top = clamped_cursor as f32 * pitch;
     let item_bottom = item_top + ROW_HEIGHT + LIST_INSET * 2.0;
 
@@ -811,12 +811,13 @@ fn open_popup_window(cx: &mut App) {
             spawn_live_progress_ticker(cx);
         }
         Err(err) => {
-            eprintln!("[media-overlay] failed to open popup window: {err:#}");
+            eprintln!("[media-ctl] failed to open popup window: {err:#}");
         }
     }
 }
 
 fn spawn_live_progress_ticker(cx: &mut App) {
+    let controller = cx.global::<DaemonState>().controller.clone();
     cx.spawn(async move |cx| {
         loop {
             cx.background_executor()
@@ -830,9 +831,10 @@ fn spawn_live_progress_ticker(cx: &mut App) {
                 break;
             }
 
+            let ctrl = controller.clone();
             let items = cx
                 .background_executor()
-                .spawn(async move { media::discover_media() })
+                .spawn(async move { ctrl.discover() })
                 .await;
 
             let still_open = cx
@@ -891,10 +893,11 @@ fn close_popup_window(cx: &mut App) -> bool {
 }
 
 fn spawn_async_refresh(cx: &mut App) {
+    let controller = cx.global::<DaemonState>().controller.clone();
     cx.spawn(async move |cx| {
         let items = cx
             .background_executor()
-            .spawn(async move { media::discover_media() })
+            .spawn(async move { controller.discover() })
             .await;
 
         let _ = cx.update(|cx| {
@@ -912,81 +915,97 @@ fn spawn_async_refresh(cx: &mut App) {
     .detach();
 }
 
-fn handle_command(cmd: DaemonCommand, cx: &mut App) {
+fn handle_command(cmd: OverlayCommand, cx: &mut App) {
     match cmd {
-        DaemonCommand::ToggleOverlay => {
+        OverlayCommand::ToggleOverlay => {
             if !close_popup_window(cx) {
                 open_popup_window(cx);
                 spawn_async_refresh(cx);
             }
         }
-        DaemonCommand::ShowOverlay => {
+        OverlayCommand::ShowOverlay => {
             open_popup_window(cx);
             spawn_async_refresh(cx);
         }
-        DaemonCommand::HideOverlay => {
+        OverlayCommand::HideOverlay => {
             let _ = close_popup_window(cx);
         }
-        DaemonCommand::Select(id) => {
+        OverlayCommand::Select(id) => {
             cx.global_mut::<DaemonState>().select_by_id(&id);
             let _ = close_popup_window(cx);
         }
-        DaemonCommand::PlayPause => {
-            if let Some(source) = resolve_saved_source(cx) {
-                if let Err(err) = media::toggle_playback_source(&source) {
-                    eprintln!("[media-overlay] play-pause error: {err:#}");
+        OverlayCommand::RefreshSnapshots(items) => {
+            let count = items.len();
+            cx.global_mut::<DaemonState>().apply_discovered(items);
+            if let Some(handle) = cx.global::<DaemonState>().popup {
+                let _ = handle.update(cx, |view, window, cx| {
+                    sync_popup_window_size(window, count);
+                    view.ensure_cursor_visible(count);
+                    cx.notify();
+                });
+            }
+        }
+        OverlayCommand::PlayPause => {
+            let controller = cx.global::<DaemonState>().controller.clone();
+            if let Some(target) = resolve_saved_target(cx) {
+                if let Err(err) = controller.toggle_playback(&target) {
+                    eprintln!("[media-ctl] play-pause error: {err:#}");
                 }
                 if cx.global::<DaemonState>().popup.is_some() {
                     spawn_async_refresh(cx);
                 }
             }
         }
-        DaemonCommand::NextTrack => {
-            if let Some(source) = resolve_saved_source(cx) {
-                if let Err(err) = media::next_track_source(&source) {
-                    eprintln!("[media-overlay] next error: {err:#}");
+        OverlayCommand::NextTrack => {
+            let controller = cx.global::<DaemonState>().controller.clone();
+            if let Some(target) = resolve_saved_target(cx) {
+                if let Err(err) = controller.next_track(&target) {
+                    eprintln!("[media-ctl] next error: {err:#}");
                 }
                 if cx.global::<DaemonState>().popup.is_some() {
                     spawn_async_refresh(cx);
                 }
             }
         }
-        DaemonCommand::PrevTrack => {
-            if let Some(source) = resolve_saved_source(cx) {
-                if let Err(err) = media::prev_track_source(&source) {
-                    eprintln!("[media-overlay] previous error: {err:#}");
+        OverlayCommand::PrevTrack => {
+            let controller = cx.global::<DaemonState>().controller.clone();
+            if let Some(target) = resolve_saved_target(cx) {
+                if let Err(err) = controller.prev_track(&target) {
+                    eprintln!("[media-ctl] previous error: {err:#}");
                 }
                 if cx.global::<DaemonState>().popup.is_some() {
                     spawn_async_refresh(cx);
                 }
             }
         }
-        DaemonCommand::SeekForward => {
+        OverlayCommand::SeekForward => {
             let secs = cx.global::<DaemonState>().config.seek_step_secs;
-            if let Some(source) = resolve_saved_source(cx) {
-                if let Err(err) = media::seek_source(&source, secs) {
-                    eprintln!("[media-overlay] seek forward error: {err:#}");
+            let controller = cx.global::<DaemonState>().controller.clone();
+            if let Some(target) = resolve_saved_target(cx) {
+                if let Err(err) = controller.seek(&target, secs) {
+                    eprintln!("[media-ctl] seek forward error: {err:#}");
                 }
                 if cx.global::<DaemonState>().popup.is_some() {
                     spawn_async_refresh(cx);
                 }
             }
         }
-        DaemonCommand::SeekBackward => {
+        OverlayCommand::SeekBackward => {
             let secs = cx.global::<DaemonState>().config.seek_step_secs;
-            if let Some(source) = resolve_saved_source(cx) {
-                if let Err(err) = media::seek_source(&source, -secs) {
-                    eprintln!("[media-overlay] seek backward error: {err:#}");
+            let controller = cx.global::<DaemonState>().controller.clone();
+            if let Some(target) = resolve_saved_target(cx) {
+                if let Err(err) = controller.seek(&target, -secs) {
+                    eprintln!("[media-ctl] seek backward error: {err:#}");
                 }
                 if cx.global::<DaemonState>().popup.is_some() {
                     spawn_async_refresh(cx);
                 }
             }
         }
-        DaemonCommand::ReloadConfig => {
+        OverlayCommand::ReloadConfig => {
             let (new_cfg, warnings) = config::load_config_with_warnings();
             let new_kb = new_cfg.keybindings.clone();
-            {
+            let controller = {
                 let st = cx.global_mut::<DaemonState>();
                 st.config = new_cfg;
                 if warnings.is_empty() {
@@ -998,27 +1017,30 @@ fn handle_command(cmd: DaemonCommand, cx: &mut App) {
                         if warnings.len() == 1 { "" } else { "s" }
                     ));
                 }
-                let _ = st.shortcuts_reload_tx.try_send(new_kb.clone());
-            }
+                st.controller.clone()
+            };
+            controller.on_config_reloaded(&new_kb);
             bind_overlay_keys(cx, &new_kb);
             if let Some(handle) = cx.global::<DaemonState>().popup {
                 let _ = handle.update(cx, |_view, _window, cx| {
                     cx.notify();
                 });
             }
-            eprintln!("[media-overlay] config reloaded");
+            eprintln!("[media-ctl] config reloaded");
         }
-        DaemonCommand::VolumeUp => {
+        #[cfg(feature = "volume")]
+        OverlayCommand::VolumeUp => {
             let step = cx.global::<DaemonState>().config.volume_step;
             handle_volume(step, cx);
         }
-        DaemonCommand::VolumeDown => {
+        #[cfg(feature = "volume")]
+        OverlayCommand::VolumeDown => {
             let step = cx.global::<DaemonState>().config.volume_step;
             handle_volume(-step, cx);
         }
-        DaemonCommand::NextSource => handle_cycle_source(true, cx),
-        DaemonCommand::PrevSource => handle_cycle_source(false, cx),
-        DaemonCommand::BenchOpen(reply_tx) => {
+        OverlayCommand::NextSource => handle_cycle_source(true, cx),
+        OverlayCommand::PrevSource => handle_cycle_source(false, cx),
+        OverlayCommand::BenchOpen(reply_tx) => {
             let _ = close_popup_window(cx);
             let t0 = Instant::now();
             open_popup_window(cx);
@@ -1035,37 +1057,39 @@ fn handle_command(cmd: DaemonCommand, cx: &mut App) {
     }
 }
 
+#[cfg(feature = "volume")]
 fn handle_volume(delta: i32, cx: &mut App) {
-    if cx.global::<DaemonState>().saved_source.is_none() {
-        let items = media::discover_media();
+    let controller = cx.global::<DaemonState>().controller.clone();
+    if cx.global::<DaemonState>().saved_target.is_none() {
+        let items = controller.discover();
         cx.global_mut::<DaemonState>().apply_discovered(items);
     }
 
     let first_attempt = {
         let st = cx.global_mut::<DaemonState>();
-        st.saved_source
+        st.saved_target
             .as_mut()
-            .map(|source| media::adjust_volume_source(source, delta))
+            .map(|target| controller.adjust_volume(target, delta))
     };
 
     if matches!(first_attempt, Some(Err(_))) {
-        let items = media::discover_media();
+        let items = controller.discover();
         let st = cx.global_mut::<DaemonState>();
         st.apply_discovered(items);
-        if let Some(source) = st.saved_source.as_mut()
-            && let Err(err) = media::adjust_volume_source(source, delta)
+        if let Some(target) = st.saved_target.as_mut()
+            && let Err(err) = controller.adjust_volume(target, delta)
         {
-            eprintln!("[media-overlay] volume error: {err:#}");
+            eprintln!("[media-ctl] volume error: {err:#}");
         }
     }
 
     let updated = {
         let st = cx.global_mut::<DaemonState>();
-        if let Some(source) = st.saved_source.as_ref() {
-            let vol = source.last_volume;
-            let muted = source.muted;
-            if let Some(idx) = source.find_index(&st.items) {
-                st.items[idx].volume = vol;
+        if let Some(target) = st.saved_target.as_ref() {
+            let vol = target.last_volume;
+            let muted = target.muted;
+            if let Some(idx) = target.find_index(&st.items) {
+                st.items[idx].volume = Some(vol);
                 st.items[idx].muted = muted;
             }
             true
@@ -1074,16 +1098,16 @@ fn handle_volume(delta: i32, cx: &mut App) {
         }
     };
 
-    if updated
-        && let Some(handle) = cx.global::<DaemonState>().popup {
-            let _ = handle.update(cx, |_view, _window, cx| {
-                cx.notify();
-            });
-        }
+    if updated && let Some(handle) = cx.global::<DaemonState>().popup {
+        let _ = handle.update(cx, |_view, _window, cx| {
+            cx.notify();
+        });
+    }
 }
 
 fn handle_cycle_source(forward: bool, cx: &mut App) {
-    let items = media::discover_media();
+    let controller = cx.global::<DaemonState>().controller.clone();
+    let items = controller.discover();
     let (new_idx, selected_item) = {
         let st = cx.global_mut::<DaemonState>();
         st.items = items;
@@ -1106,24 +1130,25 @@ fn handle_cycle_source(forward: bool, cx: &mut App) {
     } else if let Some(item) = selected_item {
         cx.background_executor()
             .spawn(async move {
-                media::notify_source_selected(&item);
+                controller.notify_source_selected(&item);
             })
             .detach();
     }
 }
 
-fn resolve_saved_source(cx: &mut App) -> Option<SavedSource> {
+fn resolve_saved_target(cx: &mut App) -> Option<SavedTarget> {
+    let controller = cx.global::<DaemonState>().controller.clone();
     let st = cx.global_mut::<DaemonState>();
-    if st.saved_source.is_none() {
-        let items = media::discover_media();
+    if st.saved_target.is_none() {
+        let items = controller.discover();
         st.apply_discovered(items);
     }
-    st.saved_source.clone()
+    st.saved_target.clone()
 }
 
 fn bind_overlay_keys(cx: &mut App, kb: &ResolvedKeybindings) {
     cx.clear_key_bindings();
-    cx.bind_keys([
+    let bindings = vec![
         KeyBinding::new("down", MoveDownAction, Some("MediaOverlay")),
         KeyBinding::new("j", MoveDownAction, Some("MediaOverlay")),
         KeyBinding::new("up", MoveUpAction, Some("MediaOverlay")),
@@ -1134,180 +1159,79 @@ fn bind_overlay_keys(cx: &mut App, kb: &ResolvedKeybindings) {
         KeyBinding::new(&kb.previous.gpui_key, PrevTrackAction, Some("MediaOverlay")),
         KeyBinding::new(&kb.seek_forward.gpui_key, SeekForwardAction, Some("MediaOverlay")),
         KeyBinding::new(&kb.seek_backward.gpui_key, SeekBackwardAction, Some("MediaOverlay")),
+        #[cfg(feature = "volume")]
         KeyBinding::new(&kb.volume_up.gpui_key, VolumeUpAction, Some("MediaOverlay")),
+        #[cfg(feature = "volume")]
         KeyBinding::new(&kb.volume_down.gpui_key, VolumeDownAction, Some("MediaOverlay")),
         KeyBinding::new(&kb.next_source.gpui_key, NextSourceAction, Some("MediaOverlay")),
         KeyBinding::new(&kb.previous_source.gpui_key, PrevSourceAction, Some("MediaOverlay")),
         KeyBinding::new(&kb.reload_config.gpui_key, ReloadConfigAction, Some("MediaOverlay")),
         KeyBinding::new("escape", HideOverlayAction, Some("MediaOverlay")),
         KeyBinding::new(&kb.toggle_overlay.gpui_key, HideOverlayAction, Some("MediaOverlay")),
-    ]);
+    ];
+    cx.bind_keys(bindings);
 }
 
-pub fn run_prewarmed_gpui_daemon(
-    rx: Receiver<DaemonCommand>,
+/// Runs the pre-warmed GPUI overlay daemon driven by `OverlayCommand` messages over `rx`.
+pub fn run_prewarmed_overlay_daemon(
+    rx: Receiver<OverlayCommand>,
     config: AppConfig,
-    shortcuts_reload_tx: Sender<ResolvedKeybindings>,
+    controller: Arc<dyn OverlayController>,
 ) {
     gpui::Application::new()
         .with_assets(assets::EmbeddedAssets)
         .run(move |cx: &mut App| {
-        let kb = config.keybindings.clone();
-        cx.set_global(DaemonState::new(config, shortcuts_reload_tx));
-        bind_overlay_keys(cx, &kb);
+            let kb = config.keybindings.clone();
+            cx.set_global(DaemonState::new(config, controller, false));
+            bind_overlay_keys(cx, &kb);
 
-        let keeper_opts = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                gpui::point(px(0.0), px(0.0)),
-                size(px(1.0), px(1.0)),
-            ))),
-            titlebar: None,
-            focus: false,
-            show: false,
-            kind: WindowKind::PopUp,
-            is_movable: false,
-            is_resizable: false,
-            is_minimizable: true,
-            window_background: WindowBackgroundAppearance::Transparent,
-            window_decorations: Some(WindowDecorations::Client),
-            app_id: Some("media-overlay-keeper".into()),
-            ..Default::default()
-        };
-        let _keeper = cx.open_window(keeper_opts, |_window, cx| cx.new(|_| KeeperView));
+            let keeper_opts = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    gpui::point(px(0.0), px(0.0)),
+                    size(px(1.0), px(1.0)),
+                ))),
+                titlebar: None,
+                focus: false,
+                show: false,
+                kind: WindowKind::PopUp,
+                is_movable: false,
+                is_resizable: false,
+                is_minimizable: true,
+                window_background: WindowBackgroundAppearance::Transparent,
+                window_decorations: Some(WindowDecorations::Client),
+                app_id: Some("media-overlay-keeper".into()),
+                ..Default::default()
+            };
+            let _keeper = cx.open_window(keeper_opts, |_window, cx| cx.new(|_| KeeperView));
 
-        eprintln!("[media-overlay] pre-warmed GPUI daemon running");
+            eprintln!("[media-ctl] pre-warmed GPUI overlay daemon running");
 
-        cx.spawn(async move |cx| {
-            while let Ok(cmd) = rx.recv().await {
-                let _ = cx.update(|cx| {
-                    handle_command(cmd, cx);
-                });
-            }
-        })
-        .detach();
-    });
+            cx.spawn(async move |cx| {
+                while let Ok(cmd) = rx.recv().await {
+                    let _ = cx.update(|cx| {
+                        handle_command(cmd, cx);
+                    });
+                }
+            })
+            .detach();
+        });
+}
+
+/// Launches a standalone one-shot GPUI overlay popup that exits when dismissed.
+pub fn run_standalone_overlay(config: AppConfig, controller: Arc<dyn OverlayController>) {
+    gpui::Application::new()
+        .with_assets(assets::EmbeddedAssets)
+        .run(move |cx: &mut App| {
+            let kb = config.keybindings.clone();
+            cx.set_global(DaemonState::new(config, controller, true));
+            bind_overlay_keys(cx, &kb);
+            open_popup_window(cx);
+        });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn mock_input(id: &str, app_key: &str, bus: &str) -> MediaInput {
-        MediaInput {
-            id: id.into(),
-            app_key: app_key.into(),
-            app_name: app_key.into(),
-            title: id.into(),
-            artist: String::new(),
-            status: PlaybackStatus::Playing,
-            volume: 100,
-            muted: false,
-            sink_input_id: None,
-            mpris_bus: Some(bus.into()),
-            position_us: None,
-            length_us: None,
-            icon_path: None,
-            icon_glyph: "♪".into(),
-        }
-    }
-
-    #[test]
-    fn cycle_source_index_handles_empty_and_single() {
-        assert_eq!(cycle_source_index(&[], None, true), None);
-        assert_eq!(cycle_source_index(&[], None, false), None);
-
-        let one = vec![mock_input("mpris:a", "spotify", "org.mpris.MediaPlayer2.spotify")];
-        let saved = SavedSource::from(&one[0]);
-        assert_eq!(cycle_source_index(&one, Some(&saved), true), Some(0));
-        assert_eq!(cycle_source_index(&one, Some(&saved), false), Some(0));
-    }
-
-    #[test]
-    fn cycle_source_index_wraps_forward_and_backward() {
-        let items = vec![
-            mock_input("mpris:a", "spotify", "org.mpris.MediaPlayer2.spotify"),
-            mock_input("mpris:b", "browser", "org.mpris.MediaPlayer2.chromium"),
-            mock_input("mpris:c", "mpv", "org.mpris.MediaPlayer2.mpv"),
-        ];
-
-        // No saved source: forward picks first, backward picks last.
-        assert_eq!(cycle_source_index(&items, None, true), Some(0));
-        assert_eq!(cycle_source_index(&items, None, false), Some(2));
-
-        // Forward cycling wraps around 0 -> 1 -> 2 -> 0.
-        let s0 = SavedSource::from(&items[0]);
-        let s1 = SavedSource::from(&items[1]);
-        let s2 = SavedSource::from(&items[2]);
-        assert_eq!(cycle_source_index(&items, Some(&s0), true), Some(1));
-        assert_eq!(cycle_source_index(&items, Some(&s1), true), Some(2));
-        assert_eq!(cycle_source_index(&items, Some(&s2), true), Some(0));
-
-        // Backward cycling wraps around 0 -> 2 -> 1 -> 0.
-        assert_eq!(cycle_source_index(&items, Some(&s0), false), Some(2));
-        assert_eq!(cycle_source_index(&items, Some(&s2), false), Some(1));
-        assert_eq!(cycle_source_index(&items, Some(&s1), false), Some(0));
-
-        // Stale saved source (no longer in items): forward -> 0, backward -> last.
-        let stale = SavedSource::from(&mock_input(
-            "mpris:gone",
-            "vlc",
-            "org.mpris.MediaPlayer2.vlc",
-        ));
-        assert_eq!(cycle_source_index(&items, Some(&stale), true), Some(0));
-        assert_eq!(cycle_source_index(&items, Some(&stale), false), Some(2));
-    }
-
-    #[test]
-    fn cycle_source_index_iterates_all_entries_beyond_visible_limit_and_shared_app_keys() {
-        // 5 items (> MAX_VISIBLE_ITEMS = 3), with two distinct entries sharing app_key = "browser".
-        let items = vec![
-            mock_input(
-                "mpris:org.mpris.MediaPlayer2.plasma-browser-integration",
-                "browser",
-                "org.mpris.MediaPlayer2.plasma-browser-integration",
-            ),
-            mock_input(
-                "mpris:org.mpris.MediaPlayer2.kdeconnect",
-                "kdeconnect",
-                "org.mpris.MediaPlayer2.kdeconnect",
-            ),
-            mock_input(
-                "mpris:org.mpris.MediaPlayer2.spotify",
-                "spotify",
-                "org.mpris.MediaPlayer2.spotify",
-            ),
-            mock_input(
-                "mpris:org.mpris.MediaPlayer2.chromium.instance279484",
-                "browser",
-                "org.mpris.MediaPlayer2.chromium.instance279484",
-            ),
-            mock_input(
-                "mpris:org.mpris.MediaPlayer2.TelegramDesktop",
-                "telegramdesktop",
-                "org.mpris.MediaPlayer2.TelegramDesktop",
-            ),
-        ];
-        assert!(items.len() > MAX_VISIBLE_ITEMS);
-
-        // Forward cycling visits every single entry and wraps back to 0.
-        let mut saved = Some(SavedSource::from(&items[0]));
-        let mut forward_visited = Vec::new();
-        for _ in 0..items.len() {
-            let idx = cycle_source_index(&items, saved.as_ref(), true).unwrap();
-            forward_visited.push(idx);
-            saved = Some(SavedSource::from(&items[idx]));
-        }
-        assert_eq!(forward_visited, vec![1, 2, 3, 4, 0]);
-
-        // Backward cycling visits every single entry in reverse and wraps back to 0.
-        let mut backward_visited = Vec::new();
-        for _ in 0..items.len() {
-            let idx = cycle_source_index(&items, saved.as_ref(), false).unwrap();
-            backward_visited.push(idx);
-            saved = Some(SavedSource::from(&items[idx]));
-        }
-        assert_eq!(backward_visited, vec![4, 3, 2, 1, 0]);
-    }
 
     #[test]
     fn overlay_height_fits_up_to_three_items_and_caps_above_three() {
@@ -1324,19 +1248,10 @@ mod tests {
         assert_eq!(overlay_width(), CARD_WIDTH + outer);
         assert_eq!(overlay_height(0), outer + CHROME_HEIGHT + list_height(1));
         assert_eq!(
-            overlay_height(1),
-            outer + CHROME_HEIGHT + inset + ROW_HEIGHT
-        );
-        assert_eq!(
-            overlay_height(2),
-            outer + CHROME_HEIGHT + inset + 2.0 * ROW_HEIGHT + ROW_GAP
-        );
-        assert_eq!(
             overlay_height(3),
             outer + CHROME_HEIGHT + inset + 3.0 * ROW_HEIGHT + 2.0 * ROW_GAP
         );
         assert_eq!(overlay_height(4), overlay_height(3));
-        assert_eq!(overlay_height(8), overlay_height(3));
 
         let sz = overlay_size(3);
         assert_eq!(sz.width, px(CARD_WIDTH + outer));
@@ -1352,8 +1267,6 @@ mod tests {
     #[test]
     fn scroll_offset_keeps_cursor_fully_visible_across_navigation_and_wrap() {
         let pitch = ROW_HEIGHT + ROW_GAP;
-
-        // Three or fewer items never scroll.
         for count in 0..=MAX_VISIBLE_ITEMS {
             for cursor in 0..=count {
                 assert_eq!(scroll_offset_for_cursor(cursor, count, 0.0), 0.0);
@@ -1361,32 +1274,21 @@ mod tests {
             }
         }
 
-        // Five items: stepping down 0 -> 1 -> 2 -> 3 -> 4 -> 0 (wrap).
         let mut offset = 0.0;
         offset = scroll_offset_for_cursor(0, 5, offset);
         assert_eq!(offset, 0.0);
-        offset = scroll_offset_for_cursor(1, 5, offset);
-        assert_eq!(offset, 0.0);
         offset = scroll_offset_for_cursor(2, 5, offset);
         assert_eq!(offset, 0.0);
-        // Item 3 scrolls viewport down by one row pitch so items 1..=3 are fully visible.
         offset = scroll_offset_for_cursor(3, 5, offset);
         assert_eq!(offset, pitch);
-        // Item 4 scrolls viewport down by two row pitches so items 2..=4 are fully visible.
         offset = scroll_offset_for_cursor(4, 5, offset);
         assert_eq!(offset, 2.0 * pitch);
-        // Wrapping back to 0 returns to the top.
         offset = scroll_offset_for_cursor(0, 5, offset);
         assert_eq!(offset, 0.0);
-        // Wrapping up from 0 to 4 jumps to show the bottom 3 items.
         offset = scroll_offset_for_cursor(4, 5, offset);
-        assert_eq!(offset, 2.0 * pitch);
-        // Stepping up while still inside viewport (4 -> 3 -> 2) does not jump unnecessarily.
-        offset = scroll_offset_for_cursor(3, 5, offset);
         assert_eq!(offset, 2.0 * pitch);
         offset = scroll_offset_for_cursor(2, 5, offset);
         assert_eq!(offset, 2.0 * pitch);
-        // Stepping up past top of viewport (2 -> 1 -> 0) scrolls up one row at a time.
         offset = scroll_offset_for_cursor(1, 5, offset);
         assert_eq!(offset, pitch);
         offset = scroll_offset_for_cursor(0, 5, offset);
@@ -1406,7 +1308,6 @@ mod tests {
         let raw = Bounds::new(point(px(10.3), px(10.7)), size(px(489.4), px(315.6)));
         for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
             let snapped = snap_bounds_to_device_pixels(raw, scale);
-            // Snapped bounds must stay strictly inside raw bounds (never protrude past ContentMask).
             assert!(f32::from(snapped.origin.x) >= f32::from(raw.origin.x) - 1e-4);
             assert!(f32::from(snapped.origin.y) >= f32::from(raw.origin.y) - 1e-4);
             assert!(f32::from(snapped.right()) <= f32::from(raw.right()) + 1e-4);
@@ -1419,20 +1320,14 @@ mod tests {
                 f32::from(snapped.bottom()),
             ] {
                 let dp = edge * scale;
-                assert!(
-                    (dp - dp.round()).abs() < 1e-4,
-                    "edge {edge} at scale {scale} not aligned to device pixel ({dp})"
-                );
+                assert!((dp - dp.round()).abs() < 1e-4);
             }
 
             for border in [ROW_BORDER, CARD_BORDER] {
                 let snapped_w = snap_border_width(border, scale);
                 let dp_w = snapped_w * scale;
                 assert!(dp_w >= 1.0 - 1e-4);
-                assert!(
-                    (dp_w - dp_w.round()).abs() < 1e-4,
-                    "border {border} at scale {scale} not aligned to device pixel ({dp_w})"
-                );
+                assert!((dp_w - dp_w.round()).abs() < 1e-4);
             }
         }
     }

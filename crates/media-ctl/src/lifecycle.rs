@@ -3,9 +3,10 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
+use media_gpui_overlay::assets;
 use zbus::blocking::Connection;
 
-const DEFAULT_CONFIG: &str = r#"# media-overlay configuration
+const DEFAULT_CONFIG: &str = r#"# media-ctl configuration
 # Available built-in themes: "gruvbox", "midnight"
 theme = "gruvbox"
 volume_step = 5
@@ -41,8 +42,8 @@ const GLOBAL_ACTIONS: &[&str] = &[
     "toggle-overlay",
 ];
 
-const KDE_ENV_SCRIPT: &str = include_str!("../scripts/env/kde.sh");
-const GNOME_ENV_SCRIPT: &str = include_str!("../scripts/env/gnome.sh");
+const KDE_ENV_SCRIPT: &str = include_str!("../../../scripts/env/kde.sh");
+const GNOME_ENV_SCRIPT: &str = include_str!("../../../scripts/env/gnome.sh");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DesktopEnv {
@@ -124,6 +125,10 @@ fn home_dir() -> PathBuf {
 }
 
 fn systemd_unit_path() -> PathBuf {
+    home_dir().join(".config/systemd/user/media-ctl.service")
+}
+
+fn legacy_systemd_unit_path() -> PathBuf {
     home_dir().join(".config/systemd/user/media-overlay.service")
 }
 
@@ -142,9 +147,7 @@ fn app_icon_path() -> PathBuf {
     app_icon_path_for(xdg.as_deref(), &home)
 }
 
-/// Monochrome KDE-style symbolic variant (recolored by the shell) used by the tray.
 fn tray_icon_path_for(app_icon: &std::path::Path) -> PathBuf {
-    // <data_home>/icons/hicolor/scalable/{apps -> status}/media-overlay-symbolic.svg
     app_icon
         .parent()
         .and_then(|p| p.parent())
@@ -153,7 +156,6 @@ fn tray_icon_path_for(app_icon: &std::path::Path) -> PathBuf {
 }
 
 fn refresh_icon_cache(icon_path: &std::path::Path) {
-    // icon_path is <data_home>/icons/hicolor/scalable/apps/media-overlay.svg
     if let Some(hicolor_dir) = icon_path
         .parent()
         .and_then(|p| p.parent())
@@ -176,8 +178,8 @@ fn install_app_icon() -> Result<PathBuf> {
     }
     let tray_path = tray_icon_path_for(&icon_path);
     for (path, bytes) in [
-        (&icon_path, crate::assets::APP_ICON_SVG),
-        (&tray_path, crate::assets::TRAY_ICON_SVG),
+        (&icon_path, assets::APP_ICON_SVG),
+        (&tray_path, assets::TRAY_ICON_SVG),
     ] {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -187,6 +189,34 @@ fn install_app_icon() -> Result<PathBuf> {
     }
     refresh_icon_cache(&icon_path);
     Ok(icon_path)
+}
+
+fn desktop_entry_path_for(xdg_data_home: Option<&str>, home: &str) -> PathBuf {
+    let data_home = match xdg_data_home.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => PathBuf::from(home).join(".local/share"),
+    };
+    data_home.join("applications/media-ctl.desktop")
+}
+
+fn desktop_entry_path() -> PathBuf {
+    let xdg = std::env::var("XDG_DATA_HOME").ok();
+    desktop_entry_path_for(xdg.as_deref(), &home_dir().to_string_lossy())
+}
+
+fn desktop_entry_content(exe_str: &str) -> String {
+    format!(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Name=Media Overlay\n\
+         Comment=Media source selector overlay\n\
+         Exec={exe_str} daemon\n\
+         Icon=media-overlay\n\
+         StartupWMClass=media-overlay\n\
+         NoDisplay=true\n\
+         Terminal=false\n\
+         Categories=AudioVideo;Audio;\n"
+    )
 }
 
 fn install_desktop_entry(exe_str: &str) -> Result<PathBuf> {
@@ -212,35 +242,6 @@ pub fn ensure_app_icon_installed() {
     }
 }
 
-fn desktop_entry_path_for(xdg_data_home: Option<&str>, home: &str) -> PathBuf {
-    let data_home = match xdg_data_home.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(dir) => PathBuf::from(dir),
-        None => PathBuf::from(home).join(".local/share"),
-    };
-    data_home.join("applications/media-overlay.desktop")
-}
-
-fn desktop_entry_path() -> PathBuf {
-    let xdg = std::env::var("XDG_DATA_HOME").ok();
-    desktop_entry_path_for(xdg.as_deref(), &home_dir().to_string_lossy())
-}
-
-/// Hidden from app launchers (`NoDisplay`); exists so shells map the window/tray to the app icon.
-fn desktop_entry_content(exe_str: &str) -> String {
-    format!(
-        "[Desktop Entry]\n\
-         Type=Application\n\
-         Name=Media Overlay\n\
-         Comment=Media source selector overlay\n\
-         Exec={exe_str} daemon\n\
-         Icon=media-overlay\n\
-         StartupWMClass=media-overlay\n\
-         NoDisplay=true\n\
-         Terminal=false\n\
-         Categories=AudioVideo;Audio;\n"
-    )
-}
-
 fn systemd_unit_content(exe_str: &str, env: DesktopEnv) -> String {
     let (after_extra, wants_line) = match env {
         DesktopEnv::Kde => (
@@ -251,7 +252,7 @@ fn systemd_unit_content(exe_str: &str, env: DesktopEnv) -> String {
     };
     format!(
         "[Unit]\n\
-         Description=GPUI Media Input Selector Overlay Daemon\n\
+         Description=media-ctl GPUI Media Overlay Daemon\n\
          Documentation=https://github.com/DavidTelenko/media-overlay\n\
          PartOf=graphical-session.target\n\
          After=graphical-session.target pipewire-pulse.service{after_extra}\n\
@@ -310,7 +311,7 @@ fn unregister_kglobalaccel_dbus() {
     }
 }
 
-pub fn run_setup() -> Result<()> {
+pub fn run_setup(no_daemon: bool) -> Result<()> {
     let raw_exe =
         std::env::current_exe().context("failed to determine current executable path")?;
     let exe = std::fs::canonicalize(&raw_exe).unwrap_or(raw_exe);
@@ -319,8 +320,7 @@ pub fn run_setup() -> Result<()> {
     let env = DesktopEnv::detect();
     println!("==> Detected desktop environment: {}", env.label());
 
-    // Seed default config if none exists (never overwrite existing config or dotfiles symlink).
-    let cfg_path = crate::config::config_path();
+    let cfg_path = media_gpui_overlay::config_path();
     if !cfg_path.exists() {
         if let Some(parent) = cfg_path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -329,61 +329,70 @@ pub fn run_setup() -> Result<()> {
         println!("==> Created default config at {}", cfg_path.display());
     }
 
-    // Write systemd user unit pointing to the active binary.
-    let unit_path = systemd_unit_path();
-    if let Some(parent) = unit_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let unit_content = systemd_unit_content(&exe_str, env);
-    // Remove symlink if a previous symlink existed so we write a clean unit file.
-    if unit_path.symlink_metadata().is_ok() {
-        let _ = std::fs::remove_file(&unit_path);
-    }
-    std::fs::write(&unit_path, unit_content)
-        .with_context(|| format!("failed to write {}", unit_path.display()))?;
-    println!("==> Installed systemd user unit at {}", unit_path.display());
-
     let icon_path = install_app_icon()?;
     println!("==> Installed app icon at {}", icon_path.display());
 
     let desktop_path = install_desktop_entry(&exe_str)?;
     println!("==> Installed desktop entry at {}", desktop_path.display());
 
-    // Run desktop-environment-specific setup procedure.
     if let Some((name, script)) = env.env_script() {
         run_env_script(name, script, "setup")?;
     } else {
         eprintln!(
             "==> Warning: unrecognized desktop environment; skipping DE-specific setup. \
-             Bind keys in your compositor to `media-overlay toggle`, `media-overlay play-pause`, etc."
+             Bind keys in your compositor to `media-ctl overlay`, `media-ctl play-pause`, etc."
         );
     }
 
-    println!("==> Enabling and starting media-overlay.service...");
-    let _ = Command::new("systemctl")
-        .args(["--user", "daemon-reload"])
-        .status();
-    let _ = Command::new("systemctl")
-        .args(["--user", "enable", "--now", "media-overlay.service"])
-        .status();
-    let _ = Command::new("systemctl")
-        .args(["--user", "restart", "media-overlay.service"])
-        .status();
+    if !no_daemon {
+        // Disable legacy media-overlay.service if present to avoid shortcut/tray conflicts.
+        let legacy_unit = legacy_systemd_unit_path();
+        if legacy_unit.exists() {
+            let _ = Command::new("systemctl")
+                .args(["--user", "disable", "--now", "media-overlay.service"])
+                .status();
+            let _ = std::fs::remove_file(&legacy_unit);
+        }
 
-    println!("==> media-overlay setup complete.");
+        let unit_path = systemd_unit_path();
+        if let Some(parent) = unit_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if unit_path.symlink_metadata().is_ok() {
+            let _ = std::fs::remove_file(&unit_path);
+        }
+        std::fs::write(&unit_path, systemd_unit_content(&exe_str, env))
+            .with_context(|| format!("failed to write {}", unit_path.display()))?;
+        println!("==> Installed systemd user unit at {}", unit_path.display());
+
+        println!("==> Enabling and starting media-ctl.service...");
+        let _ = Command::new("systemctl")
+            .args(["--user", "daemon-reload"])
+            .status();
+        let _ = Command::new("systemctl")
+            .args(["--user", "enable", "--now", "media-ctl.service"])
+            .status();
+        let _ = Command::new("systemctl")
+            .args(["--user", "restart", "media-ctl.service"])
+            .status();
+    }
+
+    println!("==> media-ctl setup complete.");
     Ok(())
 }
 
 pub fn run_uninstall() -> Result<()> {
-    println!("==> Stopping and disabling media-overlay.service...");
-    let _ = Command::new("systemctl")
-        .args(["--user", "disable", "--now", "media-overlay.service"])
-        .status();
+    for unit_name in ["media-ctl.service", "media-overlay.service"] {
+        let _ = Command::new("systemctl")
+            .args(["--user", "disable", "--now", unit_name])
+            .status();
+    }
 
-    let unit_path = systemd_unit_path();
-    if unit_path.symlink_metadata().is_ok() {
-        let _ = std::fs::remove_file(&unit_path);
-        println!("==> Removed {}", unit_path.display());
+    for unit_path in [systemd_unit_path(), legacy_systemd_unit_path()] {
+        if unit_path.symlink_metadata().is_ok() {
+            let _ = std::fs::remove_file(&unit_path);
+            println!("==> Removed {}", unit_path.display());
+        }
     }
     let _ = Command::new("systemctl")
         .args(["--user", "daemon-reload"])
@@ -399,6 +408,7 @@ pub fn run_uninstall() -> Result<()> {
 
     let runtime_dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
     for file in [
+        "media-ctl.sock",
         "media-overlay.sock",
         "media-overlay-ui.sock",
         "media-overlay-state.json",
@@ -424,23 +434,23 @@ pub fn run_uninstall() -> Result<()> {
         println!("==> Removed {}", desktop_path.display());
     }
 
-    let local_bin = home_dir().join(".local/bin/media-overlay");
-    if local_bin.symlink_metadata().is_ok() {
-        let _ = std::fs::remove_file(&local_bin);
-        println!("==> Removed {}", local_bin.display());
+    for bin_name in ["media-ctl", "media-overlay"] {
+        let local_bin = home_dir().join(".local/bin").join(bin_name);
+        if local_bin.symlink_metadata().is_ok() {
+            let _ = std::fs::remove_file(&local_bin);
+            println!("==> Removed {}", local_bin.display());
+        }
+        let cargo_bin = home_dir().join(".cargo/bin").join(bin_name);
+        if cargo_bin.exists() && has_cmd("cargo") {
+            let _ = Command::new("cargo")
+                .args(["uninstall", bin_name])
+                .status();
+        } else if cargo_bin.symlink_metadata().is_ok() {
+            let _ = std::fs::remove_file(&cargo_bin);
+        }
     }
 
-    let cargo_bin = home_dir().join(".cargo/bin/media-overlay");
-    if cargo_bin.exists() && has_cmd("cargo") {
-        println!("==> Running cargo uninstall media-overlay...");
-        let _ = Command::new("cargo")
-            .args(["uninstall", "media-overlay"])
-            .status();
-    } else if cargo_bin.symlink_metadata().is_ok() {
-        let _ = std::fs::remove_file(&cargo_bin);
-    }
-
-    println!("==> media-overlay completely uninstalled.");
+    println!("==> media-ctl completely uninstalled.");
     Ok(())
 }
 
@@ -474,26 +484,26 @@ mod tests {
 
     #[test]
     fn systemd_unit_adds_kglobalaccel_only_on_kde() {
-        let kde_unit = systemd_unit_content("/usr/bin/media-overlay", DesktopEnv::Kde);
+        let kde_unit = systemd_unit_content("/usr/bin/media-ctl", DesktopEnv::Kde);
         assert!(kde_unit.contains("Wants=plasma-kglobalaccel.service"));
         assert!(kde_unit.contains(
             "After=graphical-session.target pipewire-pulse.service plasma-kglobalaccel.service"
         ));
-        assert!(kde_unit.contains("ExecStart=/usr/bin/media-overlay daemon"));
+        assert!(kde_unit.contains("ExecStart=/usr/bin/media-ctl daemon"));
 
-        let gnome_unit = systemd_unit_content("/usr/bin/media-overlay", DesktopEnv::Gnome);
+        let gnome_unit = systemd_unit_content("/usr/bin/media-ctl", DesktopEnv::Gnome);
         assert!(!gnome_unit.contains("plasma-kglobalaccel.service"));
-        assert!(gnome_unit.contains("ExecStart=/usr/bin/media-overlay daemon"));
+        assert!(gnome_unit.contains("ExecStart=/usr/bin/media-ctl daemon"));
     }
 
     #[test]
     fn desktop_entry_is_hidden_and_points_to_daemon() {
         assert_eq!(
             desktop_entry_path_for(None, "/home/alice"),
-            PathBuf::from("/home/alice/.local/share/applications/media-overlay.desktop")
+            PathBuf::from("/home/alice/.local/share/applications/media-ctl.desktop")
         );
-        let content = desktop_entry_content("/bin/media-overlay");
-        assert!(content.contains("Exec=/bin/media-overlay daemon\n"));
+        let content = desktop_entry_content("/bin/media-ctl");
+        assert!(content.contains("Exec=/bin/media-ctl daemon\n"));
         assert!(content.contains("NoDisplay=true\n"));
         assert!(content.contains("StartupWMClass=media-overlay\n"));
     }
@@ -507,7 +517,7 @@ mod tests {
                 "/home/alice/.local/share/icons/hicolor/scalable/status/media-overlay-symbolic.svg"
             )
         );
-        let svg = std::str::from_utf8(crate::assets::TRAY_ICON_SVG).unwrap();
+        let svg = std::str::from_utf8(assets::TRAY_ICON_SVG).unwrap();
         assert!(svg.contains("id=\"current-color-scheme\""));
         assert!(svg.contains("ColorScheme-Text"));
     }

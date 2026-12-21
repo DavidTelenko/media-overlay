@@ -1,0 +1,28 @@
+[package]
+name = "media-gpui-overlay"
+version.workspace = true
+edition.workspace = true
+description = "Backend-agnostic GPUI media source selector overlay"
+
+[features]
+default = []
+volume = ["media-core/volume"]
+
+[dependencies]
+anyhow.workspace = true
+async-channel.workspace = true
+media-core.workspace = true
+serde.workspace = true
+toml.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui = { workspace = true, features = ["font-kit", "wayland"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+gpui = { workspace = true, features = ["windows-manifest"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui = { workspace = true, features = ["font-kit"] }
+
+[lints]
+workspace = true

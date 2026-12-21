@@ -1,0 +1,16 @@
+[package]
+name = "media-core"
+version.workspace = true
+edition.workspace = true
+description = "Shared domain types, player matching, timeline interpolation, and backend traits"
+
+[features]
+default = []
+volume = []
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,23 @@
+[package]
+name = "media-linux-mpris"
+version.workspace = true
+edition.workspace = true
+description = "Linux MPRIS v2 D-Bus and PipeWire/pactl media backend"
+
+[features]
+default = ["volume"]
+volume = ["media-core/volume"]
+
+[dependencies]
+anyhow.workspace = true
+media-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+async-io.workspace = true
+futures-lite.workspace = true
+zbus.workspace = true
+
+[lints]
+workspace = true

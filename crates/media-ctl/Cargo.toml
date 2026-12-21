@@ -1,0 +1,34 @@
+[package]
+name = "media-ctl"
+version.workspace = true
+edition.workspace = true
+description = "playerctl-compatible media CLI and GPUI overlay invocator"
+
+[[bin]]
+name = "media-ctl"
+path = "src/main.rs"
+
+[features]
+default = ["overlay"]
+overlay = ["dep:media-gpui-overlay"]
+volume = ["media-core/volume", "media-gpui-overlay?/volume", "media-linux-mpris/volume"]
+
+[dependencies]
+anyhow.workspace = true
+async-channel.workspace = true
+clap.workspace = true
+media-core.workspace = true
+media-gpui-overlay = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+async-io.workspace = true
+futures-lite.workspace = true
+ksni.workspace = true
+media-linux-mpris = { workspace = true, default-features = false }
+zbus.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+media-win-smtc.workspace = true
+
+[lints]
+workspace = true

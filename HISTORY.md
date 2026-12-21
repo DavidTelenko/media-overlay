@@ -11,3 +11,4 @@
 - [x] feat: add icons to the overlay (play/paused/stopped, recording-style active circle) and a custom media-overlay SVG icon for the overlay header, notifications, and hicolor icon theme.
 - [x] fix: the border in the overlay is wacky, make sure it's always visible, and add a little bit of margin to the whole window (outside of the border, make it fully transparent).
 - [x] fix: ensure next_source/prev_source iterates over all entries regardless of UI visible list limit or shared app_key values.
+- [x] refactor: convert repository into cross-platform Cargo workspace (`media-core`, `media-linux-mpris`, `media-win-smtc`, `media-gpui-overlay`, `media-ctl`) with compile-time capability stripping, `playerctl`-compatible CLI, decoupled GPUI overlay invocator, `justfile`, and Linux/Windows lifecycle scripts.

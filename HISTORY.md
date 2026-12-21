@@ -12,3 +12,4 @@
 - [x] fix: the border in the overlay is wacky, make sure it's always visible, and add a little bit of margin to the whole window (outside of the border, make it fully transparent).
 - [x] fix: ensure next_source/prev_source iterates over all entries regardless of UI visible list limit or shared app_key values.
 - [x] refactor: convert repository into cross-platform Cargo workspace (`media-core`, `media-linux-mpris`, `media-win-smtc`, `media-gpui-overlay`, `media-ctl`) with compile-time capability stripping, `playerctl`-compatible CLI, decoupled GPUI overlay invocator, `justfile`, and Linux/Windows lifecycle scripts.
+- [x] fix: prevent overlay popup from opening maximized/fullscreen before resizing by enforcing minimum bounds, observing window bounds to immediately unmaximize/exit fullscreen, deferring transient maximized frames, and constraining the card to fixed dimensions.

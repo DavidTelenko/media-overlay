@@ -6,7 +6,7 @@ use gpui::prelude::FluentBuilder;
 use gpui::{
     App, AppContext, BorderStyle, Bounds, Context, Corners, Edges, FocusHandle, Focusable, Global,
     InteractiveElement, IntoElement, KeyBinding, ObjectFit, ParentElement, Render, ScrollHandle,
-    SharedString, StatefulInteractiveElement, Styled, StyledImage, Window,
+    SharedString, StatefulInteractiveElement, Styled, StyledImage, Subscription, Window,
     WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowHandle, WindowKind,
     WindowOptions, actions, canvas, div, img, point, px, quad, rgba, size, svg,
 };
@@ -34,6 +34,7 @@ const FOOTER_HEIGHT: f32 = 24.0;
 const CHROME_HEIGHT: f32 =
     CARD_PADDING * 2.0 + CARD_BORDER * 2.0 + CARD_GAP * 2.0 + HEADER_HEIGHT + FOOTER_HEIGHT;
 const POPUP_MIN_LIFETIME: Duration = Duration::from_millis(250);
+const UNMAXIMIZE_GRACE_PERIOD: Duration = Duration::from_millis(120);
 
 actions!(
     media_overlay,
@@ -164,10 +165,13 @@ pub struct MediaOverlayView {
     focus_handle: FocusHandle,
     scroll_handle: ScrollHandle,
     cursor: usize,
+    opened_at: Instant,
+    unmaximize_fallback_scheduled: bool,
+    _bounds_subscription: Subscription,
 }
 
 impl MediaOverlayView {
-    fn new(cx: &mut Context<Self>) -> Self {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let state = cx.global::<DaemonState>();
         let cursor = state
             .saved_target
@@ -179,10 +183,18 @@ impl MediaOverlayView {
         if offset > 0.0 {
             scroll_handle.set_offset(point(px(0.0), px(-offset)));
         }
+        let bounds_subscription = cx.observe_window_bounds(window, |_view, window, cx| {
+            let count = cx.global::<DaemonState>().items.len();
+            sync_popup_window_size(window, count);
+            cx.notify();
+        });
         Self {
             focus_handle: cx.focus_handle(),
             scroll_handle,
             cursor,
+            opened_at: Instant::now(),
+            unmaximize_fallback_scheduled: false,
+            _bounds_subscription: bounds_subscription,
         }
     }
 
@@ -278,7 +290,29 @@ fn dismiss_popup(window: &mut Window, cx: &mut App) {
 }
 
 impl Render for MediaOverlayView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if should_defer_maximized_frame(
+            window.is_fullscreen(),
+            window.is_maximized(),
+            self.opened_at.elapsed(),
+        ) {
+            let count = cx.global::<DaemonState>().items.len();
+            sync_popup_window_size(window, count);
+            if !self.unmaximize_fallback_scheduled {
+                self.unmaximize_fallback_scheduled = true;
+                let remaining = UNMAXIMIZE_GRACE_PERIOD.saturating_sub(self.opened_at.elapsed());
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(remaining).await;
+                    let _ = this.update(cx, |_, cx| cx.notify());
+                })
+                .detach();
+            }
+            return div()
+                .track_focus(&self.focus_handle)
+                .size_full()
+                .bg(rgba(0x0000_0000));
+        }
+
         let state = cx.global::<DaemonState>();
         let theme = state.config.theme;
         let kb = state.config.keybindings.clone();
@@ -546,7 +580,9 @@ impl Render for MediaOverlayView {
 
         let card = div()
             .relative()
-            .size_full()
+            .w(px(CARD_WIDTH))
+            .h(px(card_height(items.len())))
+            .flex_shrink_0()
             .p(px(CARD_PADDING + CARD_BORDER))
             .flex()
             .flex_col()
@@ -711,6 +747,9 @@ impl Render for MediaOverlayView {
             }));
 
         root.size_full()
+            .flex()
+            .items_center()
+            .justify_center()
             .p(px(WINDOW_MARGIN))
             .bg(rgba(0x0000_0000))
             .child(card)
@@ -722,12 +761,16 @@ fn list_height(item_count: usize) -> f32 {
     LIST_INSET * 2.0 + visible as f32 * ROW_HEIGHT + visible.saturating_sub(1) as f32 * ROW_GAP
 }
 
+fn card_height(item_count: usize) -> f32 {
+    CHROME_HEIGHT + list_height(item_count)
+}
+
 fn overlay_width() -> f32 {
     CARD_WIDTH + WINDOW_MARGIN * 2.0
 }
 
 fn overlay_height(item_count: usize) -> f32 {
-    WINDOW_MARGIN * 2.0 + CHROME_HEIGHT + list_height(item_count)
+    WINDOW_MARGIN * 2.0 + card_height(item_count)
 }
 
 fn overlay_size(item_count: usize) -> gpui::Size<gpui::Pixels> {
@@ -757,10 +800,55 @@ fn scroll_offset_for_cursor(cursor: usize, item_count: usize, current_scroll_top
     scroll_top.clamp(0.0, max_scroll)
 }
 
-fn sync_popup_window_size(window: &mut Window, item_count: usize) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PopupSizeAction {
+    None,
+    ExitFullscreen,
+    #[cfg(target_os = "linux")]
+    Unmaximize,
+    Resize(gpui::Size<gpui::Pixels>),
+}
+
+fn plan_popup_size_action(
+    is_fullscreen: bool,
+    is_maximized: bool,
+    current_size: gpui::Size<gpui::Pixels>,
+    item_count: usize,
+) -> PopupSizeAction {
+    if is_fullscreen {
+        return PopupSizeAction::ExitFullscreen;
+    }
+    #[cfg(target_os = "linux")]
+    if is_maximized {
+        return PopupSizeAction::Unmaximize;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = is_maximized;
+
     let target = overlay_size(item_count);
-    if window.viewport_size() != target {
-        window.resize(target);
+    if current_size != target {
+        PopupSizeAction::Resize(target)
+    } else {
+        PopupSizeAction::None
+    }
+}
+
+fn should_defer_maximized_frame(is_fullscreen: bool, is_maximized: bool, elapsed: Duration) -> bool {
+    (is_fullscreen || is_maximized) && elapsed < UNMAXIMIZE_GRACE_PERIOD
+}
+
+fn sync_popup_window_size(window: &mut Window, item_count: usize) {
+    match plan_popup_size_action(
+        window.is_fullscreen(),
+        window.is_maximized(),
+        window.viewport_size(),
+        item_count,
+    ) {
+        PopupSizeAction::None => {}
+        PopupSizeAction::ExitFullscreen => window.toggle_fullscreen(),
+        #[cfg(target_os = "linux")]
+        PopupSizeAction::Unmaximize => window.zoom_window(),
+        PopupSizeAction::Resize(target) => window.resize(target),
     }
 }
 
@@ -795,12 +883,14 @@ fn open_popup_window(cx: &mut App) {
         display_id: primary_display,
         window_background: WindowBackgroundAppearance::Transparent,
         window_decorations: Some(WindowDecorations::Client),
-        window_min_size: None,
+        window_min_size: Some(overlay_size(1)),
         app_id: Some("media-overlay".into()),
         ..Default::default()
     };
 
-    match cx.open_window(opts, |_window, cx| cx.new(MediaOverlayView::new)) {
+    match cx.open_window(opts, |window, cx| {
+        cx.new(|cx| MediaOverlayView::new(window, cx))
+    }) {
         Ok(handle) => {
             let st = cx.global_mut::<DaemonState>();
             st.popup = Some(handle);
@@ -1329,6 +1419,71 @@ mod tests {
                 assert!(dp_w >= 1.0 - 1e-4);
                 assert!((dp_w - dp_w.round()).abs() < 1e-4);
             }
+        }
+    }
+
+    #[test]
+    fn plan_popup_size_action_exits_fullscreen_and_maximized_before_resizing() {
+        let fullscreen_size = size(px(1536.0), px(864.0));
+        let expected = overlay_size(3);
+
+        assert_eq!(
+            plan_popup_size_action(true, false, fullscreen_size, 3),
+            PopupSizeAction::ExitFullscreen
+        );
+        assert_eq!(
+            plan_popup_size_action(true, true, fullscreen_size, 3),
+            PopupSizeAction::ExitFullscreen
+        );
+
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            plan_popup_size_action(false, true, fullscreen_size, 3),
+            PopupSizeAction::Unmaximize
+        );
+
+        assert_eq!(
+            plan_popup_size_action(false, false, fullscreen_size, 3),
+            PopupSizeAction::Resize(expected)
+        );
+        assert_eq!(
+            plan_popup_size_action(false, false, expected, 3),
+            PopupSizeAction::None
+        );
+    }
+
+    #[test]
+    fn should_defer_maximized_frame_suppresses_only_during_grace_period() {
+        assert!(!should_defer_maximized_frame(false, false, Duration::ZERO));
+        assert!(should_defer_maximized_frame(false, true, Duration::ZERO));
+        assert!(should_defer_maximized_frame(
+            true,
+            false,
+            Duration::from_millis(50)
+        ));
+        assert!(!should_defer_maximized_frame(
+            false,
+            true,
+            UNMAXIMIZE_GRACE_PERIOD
+        ));
+        assert!(!should_defer_maximized_frame(
+            true,
+            true,
+            UNMAXIMIZE_GRACE_PERIOD + Duration::from_millis(10)
+        ));
+    }
+
+    #[test]
+    fn card_height_and_min_size_stay_consistent_across_item_counts() {
+        let min_sz = overlay_size(1);
+        for count in 0..=6 {
+            let sz = overlay_size(count);
+            assert_eq!(
+                overlay_height(count),
+                card_height(count) + WINDOW_MARGIN * 2.0
+            );
+            assert_eq!(sz.width, min_sz.width);
+            assert!(sz.height >= min_sz.height);
         }
     }
 }

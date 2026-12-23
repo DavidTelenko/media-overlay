@@ -856,6 +856,8 @@ fn open_popup_window(cx: &mut App) {
     if let Some(handle) = cx.global::<DaemonState>().popup {
         let alive = handle
             .update(cx, |view, window, cx| {
+                cx.activate(true);
+                window.activate_window();
                 window.focus(&view.focus_handle);
                 cx.notify();
             })
@@ -895,7 +897,9 @@ fn open_popup_window(cx: &mut App) {
             let st = cx.global_mut::<DaemonState>();
             st.popup = Some(handle);
             st.popup_opened_at = Some(Instant::now());
-            let _ = handle.update(cx, |view, window, _cx| {
+            let _ = handle.update(cx, |view, window, cx| {
+                cx.activate(true);
+                window.activate_window();
                 window.focus(&view.focus_handle);
             });
             spawn_live_progress_ticker(cx);

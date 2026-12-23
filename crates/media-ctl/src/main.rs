@@ -8,6 +8,8 @@ mod ipc;
 mod lifecycle;
 #[cfg(all(target_os = "linux", feature = "overlay"))]
 mod shortcuts;
+#[cfg(all(windows, feature = "overlay"))]
+mod shortcuts_win;
 #[cfg(all(target_os = "linux", feature = "overlay"))]
 mod tray;
 
@@ -467,7 +469,14 @@ fn run_daemon() -> Result<()> {
         shortcuts::spawn_global_shortcuts(tx.clone(), cfg.keybindings.clone(), reload_rx);
         Some(reload_tx)
     };
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    let reload_tx = {
+        let (reload_tx, reload_rx) =
+            async_channel::unbounded::<media_gpui_overlay::ResolvedKeybindings>();
+        shortcuts_win::spawn_global_shortcuts(tx.clone(), cfg.keybindings.clone(), reload_rx);
+        Some(reload_tx)
+    };
+    #[cfg(not(any(target_os = "linux", windows)))]
     let reload_tx = None;
 
     let backend = PlatformBackend::new()?;

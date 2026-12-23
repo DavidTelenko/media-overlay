@@ -9,9 +9,17 @@ const QT_CTRL: i32 = 0x0400_0000;
 const QT_ALT: i32 = 0x0800_0000;
 const QT_META: i32 = 0x1000_0000;
 
+// Win32 RegisterHotKey modifier bitmasks (MOD_*).
+pub const WIN_MOD_ALT: u32 = 0x0001;
+pub const WIN_MOD_CONTROL: u32 = 0x0002;
+pub const WIN_MOD_SHIFT: u32 = 0x0004;
+pub const WIN_MOD_WIN: u32 = 0x0008;
+
 #[derive(Debug, Clone)]
 pub struct ParsedKey {
     pub qt_key: i32,
+    pub win_mods: u32,
+    pub win_vk: u32,
     pub gpui_key: String,
     pub gtk_accel: String,
     pub display: String,
@@ -349,83 +357,86 @@ struct SymbolSpec {
     ch: char,
     aliases: &'static [&'static str],
     gtk_name: &'static str,
+    win_vk: u32,
     shifted: Option<char>,
     is_shifted: bool,
 }
 
 const SYMBOLS: &[SymbolSpec] = &[
-    SymbolSpec { ch: '`', aliases: &["grave", "backtick", "quoteleft"], gtk_name: "grave", shifted: Some('~'), is_shifted: false },
-    SymbolSpec { ch: '~', aliases: &["tilde", "asciitilde"], gtk_name: "asciitilde", shifted: None, is_shifted: true },
-    SymbolSpec { ch: '1', aliases: &[], gtk_name: "1", shifted: Some('!'), is_shifted: false },
-    SymbolSpec { ch: '!', aliases: &["exclam", "bang"], gtk_name: "exclam", shifted: None, is_shifted: true },
-    SymbolSpec { ch: '2', aliases: &[], gtk_name: "2", shifted: Some('@'), is_shifted: false },
-    SymbolSpec { ch: '@', aliases: &["at"], gtk_name: "at", shifted: None, is_shifted: true },
-    SymbolSpec { ch: '3', aliases: &[], gtk_name: "3", shifted: Some('#'), is_shifted: false },
-    SymbolSpec { ch: '#', aliases: &["numbersign", "hash"], gtk_name: "numbersign", shifted: None, is_shifted: true },
-    SymbolSpec { ch: '4', aliases: &[], gtk_name: "4", shifted: Some('$'), is_shifted: false },
-    SymbolSpec { ch: '$', aliases: &["dollar"], gtk_name: "dollar", shifted: None, is_shifted: true },
-    SymbolSpec { ch: '5', aliases: &[], gtk_name: "5", shifted: Some('%'), is_shifted: false },
-    SymbolSpec { ch: '%', aliases: &["percent"], gtk_name: "percent", shifted: None, is_shifted: true },
-    SymbolSpec { ch: '6', aliases: &[], gtk_name: "6", shifted: Some('^'), is_shifted: false },
-    SymbolSpec { ch: '^', aliases: &["asciicircum", "caret"], gtk_name: "asciicircum", shifted: None, is_shifted: true },
-    SymbolSpec { ch: '7', aliases: &[], gtk_name: "7", shifted: Some('&'), is_shifted: false },
-    SymbolSpec { ch: '&', aliases: &["ampersand"], gtk_name: "ampersand", shifted: None, is_shifted: true },
-    SymbolSpec { ch: '8', aliases: &[], gtk_name: "8", shifted: Some('*'), is_shifted: false },
-    SymbolSpec { ch: '*', aliases: &["asterisk", "star"], gtk_name: "asterisk", shifted: None, is_shifted: true },
-    SymbolSpec { ch: '9', aliases: &[], gtk_name: "9", shifted: Some('('), is_shifted: false },
-    SymbolSpec { ch: '(', aliases: &["parenleft"], gtk_name: "parenleft", shifted: None, is_shifted: true },
-    SymbolSpec { ch: '0', aliases: &[], gtk_name: "0", shifted: Some(')'), is_shifted: false },
-    SymbolSpec { ch: ')', aliases: &["parenright"], gtk_name: "parenright", shifted: None, is_shifted: true },
-    SymbolSpec { ch: '-', aliases: &["minus", "dash"], gtk_name: "minus", shifted: Some('_'), is_shifted: false },
-    SymbolSpec { ch: '_', aliases: &["underscore"], gtk_name: "underscore", shifted: None, is_shifted: true },
-    SymbolSpec { ch: '=', aliases: &["equal", "equals"], gtk_name: "equal", shifted: Some('+'), is_shifted: false },
-    SymbolSpec { ch: '+', aliases: &["plus"], gtk_name: "plus", shifted: None, is_shifted: true },
-    SymbolSpec { ch: '[', aliases: &["bracketleft"], gtk_name: "bracketleft", shifted: Some('{'), is_shifted: false },
-    SymbolSpec { ch: '{', aliases: &["braceleft"], gtk_name: "braceleft", shifted: None, is_shifted: true },
-    SymbolSpec { ch: ']', aliases: &["bracketright"], gtk_name: "bracketright", shifted: Some('}'), is_shifted: false },
-    SymbolSpec { ch: '}', aliases: &["braceright"], gtk_name: "braceright", shifted: None, is_shifted: true },
-    SymbolSpec { ch: '\\', aliases: &["backslash"], gtk_name: "backslash", shifted: Some('|'), is_shifted: false },
-    SymbolSpec { ch: '|', aliases: &["bar", "pipe"], gtk_name: "bar", shifted: None, is_shifted: true },
-    SymbolSpec { ch: ';', aliases: &["semicolon"], gtk_name: "semicolon", shifted: Some(':'), is_shifted: false },
-    SymbolSpec { ch: ':', aliases: &["colon"], gtk_name: "colon", shifted: None, is_shifted: true },
-    SymbolSpec { ch: '\'', aliases: &["apostrophe", "quote"], gtk_name: "apostrophe", shifted: Some('"'), is_shifted: false },
-    SymbolSpec { ch: '"', aliases: &["quotedbl", "doublequote"], gtk_name: "quotedbl", shifted: None, is_shifted: true },
-    SymbolSpec { ch: ',', aliases: &["comma"], gtk_name: "comma", shifted: Some('<'), is_shifted: false },
-    SymbolSpec { ch: '<', aliases: &["less"], gtk_name: "less", shifted: None, is_shifted: true },
-    SymbolSpec { ch: '.', aliases: &["period", "dot"], gtk_name: "period", shifted: Some('>'), is_shifted: false },
-    SymbolSpec { ch: '>', aliases: &["greater"], gtk_name: "greater", shifted: None, is_shifted: true },
-    SymbolSpec { ch: '/', aliases: &["slash"], gtk_name: "slash", shifted: Some('?'), is_shifted: false },
-    SymbolSpec { ch: '?', aliases: &["question"], gtk_name: "question", shifted: None, is_shifted: true },
+    SymbolSpec { ch: '`', aliases: &["grave", "backtick", "quoteleft"], gtk_name: "grave", win_vk: 0xC0, shifted: Some('~'), is_shifted: false },
+    SymbolSpec { ch: '~', aliases: &["tilde", "asciitilde"], gtk_name: "asciitilde", win_vk: 0xC0, shifted: None, is_shifted: true },
+    SymbolSpec { ch: '1', aliases: &[], gtk_name: "1", win_vk: 0x31, shifted: Some('!'), is_shifted: false },
+    SymbolSpec { ch: '!', aliases: &["exclam", "bang"], gtk_name: "exclam", win_vk: 0x31, shifted: None, is_shifted: true },
+    SymbolSpec { ch: '2', aliases: &[], gtk_name: "2", win_vk: 0x32, shifted: Some('@'), is_shifted: false },
+    SymbolSpec { ch: '@', aliases: &["at"], gtk_name: "at", win_vk: 0x32, shifted: None, is_shifted: true },
+    SymbolSpec { ch: '3', aliases: &[], gtk_name: "3", win_vk: 0x33, shifted: Some('#'), is_shifted: false },
+    SymbolSpec { ch: '#', aliases: &["numbersign", "hash"], gtk_name: "numbersign", win_vk: 0x33, shifted: None, is_shifted: true },
+    SymbolSpec { ch: '4', aliases: &[], gtk_name: "4", win_vk: 0x34, shifted: Some('$'), is_shifted: false },
+    SymbolSpec { ch: '$', aliases: &["dollar"], gtk_name: "dollar", win_vk: 0x34, shifted: None, is_shifted: true },
+    SymbolSpec { ch: '5', aliases: &[], gtk_name: "5", win_vk: 0x35, shifted: Some('%'), is_shifted: false },
+    SymbolSpec { ch: '%', aliases: &["percent"], gtk_name: "percent", win_vk: 0x35, shifted: None, is_shifted: true },
+    SymbolSpec { ch: '6', aliases: &[], gtk_name: "6", win_vk: 0x36, shifted: Some('^'), is_shifted: false },
+    SymbolSpec { ch: '^', aliases: &["asciicircum", "caret"], gtk_name: "asciicircum", win_vk: 0x36, shifted: None, is_shifted: true },
+    SymbolSpec { ch: '7', aliases: &[], gtk_name: "7", win_vk: 0x37, shifted: Some('&'), is_shifted: false },
+    SymbolSpec { ch: '&', aliases: &["ampersand"], gtk_name: "ampersand", win_vk: 0x37, shifted: None, is_shifted: true },
+    SymbolSpec { ch: '8', aliases: &[], gtk_name: "8", win_vk: 0x38, shifted: Some('*'), is_shifted: false },
+    SymbolSpec { ch: '*', aliases: &["asterisk", "star"], gtk_name: "asterisk", win_vk: 0x38, shifted: None, is_shifted: true },
+    SymbolSpec { ch: '9', aliases: &[], gtk_name: "9", win_vk: 0x39, shifted: Some('('), is_shifted: false },
+    SymbolSpec { ch: '(', aliases: &["parenleft"], gtk_name: "parenleft", win_vk: 0x39, shifted: None, is_shifted: true },
+    SymbolSpec { ch: '0', aliases: &[], gtk_name: "0", win_vk: 0x30, shifted: Some(')'), is_shifted: false },
+    SymbolSpec { ch: ')', aliases: &["parenright"], gtk_name: "parenright", win_vk: 0x30, shifted: None, is_shifted: true },
+    SymbolSpec { ch: '-', aliases: &["minus", "dash"], gtk_name: "minus", win_vk: 0xBD, shifted: Some('_'), is_shifted: false },
+    SymbolSpec { ch: '_', aliases: &["underscore"], gtk_name: "underscore", win_vk: 0xBD, shifted: None, is_shifted: true },
+    SymbolSpec { ch: '=', aliases: &["equal", "equals"], gtk_name: "equal", win_vk: 0xBB, shifted: Some('+'), is_shifted: false },
+    SymbolSpec { ch: '+', aliases: &["plus"], gtk_name: "plus", win_vk: 0xBB, shifted: None, is_shifted: true },
+    SymbolSpec { ch: '[', aliases: &["bracketleft"], gtk_name: "bracketleft", win_vk: 0xDB, shifted: Some('{'), is_shifted: false },
+    SymbolSpec { ch: '{', aliases: &["braceleft"], gtk_name: "braceleft", win_vk: 0xDB, shifted: None, is_shifted: true },
+    SymbolSpec { ch: ']', aliases: &["bracketright"], gtk_name: "bracketright", win_vk: 0xDD, shifted: Some('}'), is_shifted: false },
+    SymbolSpec { ch: '}', aliases: &["braceright"], gtk_name: "braceright", win_vk: 0xDD, shifted: None, is_shifted: true },
+    SymbolSpec { ch: '\\', aliases: &["backslash"], gtk_name: "backslash", win_vk: 0xDC, shifted: Some('|'), is_shifted: false },
+    SymbolSpec { ch: '|', aliases: &["bar", "pipe"], gtk_name: "bar", win_vk: 0xDC, shifted: None, is_shifted: true },
+    SymbolSpec { ch: ';', aliases: &["semicolon"], gtk_name: "semicolon", win_vk: 0xBA, shifted: Some(':'), is_shifted: false },
+    SymbolSpec { ch: ':', aliases: &["colon"], gtk_name: "colon", win_vk: 0xBA, shifted: None, is_shifted: true },
+    SymbolSpec { ch: '\'', aliases: &["apostrophe", "quote"], gtk_name: "apostrophe", win_vk: 0xDE, shifted: Some('"'), is_shifted: false },
+    SymbolSpec { ch: '"', aliases: &["quotedbl", "doublequote"], gtk_name: "quotedbl", win_vk: 0xDE, shifted: None, is_shifted: true },
+    SymbolSpec { ch: ',', aliases: &["comma"], gtk_name: "comma", win_vk: 0xBC, shifted: Some('<'), is_shifted: false },
+    SymbolSpec { ch: '<', aliases: &["less"], gtk_name: "less", win_vk: 0xBC, shifted: None, is_shifted: true },
+    SymbolSpec { ch: '.', aliases: &["period", "dot"], gtk_name: "period", win_vk: 0xBE, shifted: Some('>'), is_shifted: false },
+    SymbolSpec { ch: '>', aliases: &["greater"], gtk_name: "greater", win_vk: 0xBE, shifted: None, is_shifted: true },
+    SymbolSpec { ch: '/', aliases: &["slash"], gtk_name: "slash", win_vk: 0xBF, shifted: Some('?'), is_shifted: false },
+    SymbolSpec { ch: '?', aliases: &["question"], gtk_name: "question", win_vk: 0xBF, shifted: None, is_shifted: true },
 ];
 
 struct SpecialKeySpec {
     aliases: &'static [&'static str],
     qt_code: i32,
+    win_vk: u32,
     gpui_name: &'static str,
     gtk_name: &'static str,
     display: &'static str,
 }
 
 const SPECIAL_KEYS: &[SpecialKeySpec] = &[
-    SpecialKeySpec { aliases: &["space"], qt_code: 0x20, gpui_name: "space", gtk_name: "space", display: "Space" },
-    SpecialKeySpec { aliases: &["escape", "esc"], qt_code: 0x0100_0000, gpui_name: "escape", gtk_name: "Escape", display: "Esc" },
-    SpecialKeySpec { aliases: &["tab"], qt_code: 0x0100_0001, gpui_name: "tab", gtk_name: "Tab", display: "Tab" },
-    SpecialKeySpec { aliases: &["backspace", "bs"], qt_code: 0x0100_0003, gpui_name: "backspace", gtk_name: "BackSpace", display: "Backspace" },
-    SpecialKeySpec { aliases: &["return", "enter"], qt_code: 0x0100_0004, gpui_name: "enter", gtk_name: "Return", display: "Enter" },
-    SpecialKeySpec { aliases: &["insert", "ins"], qt_code: 0x0100_0006, gpui_name: "insert", gtk_name: "Insert", display: "Insert" },
-    SpecialKeySpec { aliases: &["delete", "del"], qt_code: 0x0100_0007, gpui_name: "delete", gtk_name: "Delete", display: "Delete" },
-    SpecialKeySpec { aliases: &["home"], qt_code: 0x0100_0010, gpui_name: "home", gtk_name: "Home", display: "Home" },
-    SpecialKeySpec { aliases: &["end"], qt_code: 0x0100_0011, gpui_name: "end", gtk_name: "End", display: "End" },
-    SpecialKeySpec { aliases: &["left"], qt_code: 0x0100_0012, gpui_name: "left", gtk_name: "Left", display: "Left" },
-    SpecialKeySpec { aliases: &["up"], qt_code: 0x0100_0013, gpui_name: "up", gtk_name: "Up", display: "Up" },
-    SpecialKeySpec { aliases: &["right"], qt_code: 0x0100_0014, gpui_name: "right", gtk_name: "Right", display: "Right" },
-    SpecialKeySpec { aliases: &["down"], qt_code: 0x0100_0015, gpui_name: "down", gtk_name: "Down", display: "Down" },
-    SpecialKeySpec { aliases: &["pageup", "pgup", "page_up"], qt_code: 0x0100_0016, gpui_name: "pageup", gtk_name: "Page_Up", display: "PageUp" },
-    SpecialKeySpec { aliases: &["pagedown", "pgdown", "page_down"], qt_code: 0x0100_0017, gpui_name: "pagedown", gtk_name: "Page_Down", display: "PageDown" },
+    SpecialKeySpec { aliases: &["space"], qt_code: 0x20, win_vk: 0x20, gpui_name: "space", gtk_name: "space", display: "Space" },
+    SpecialKeySpec { aliases: &["escape", "esc"], qt_code: 0x0100_0000, win_vk: 0x1B, gpui_name: "escape", gtk_name: "Escape", display: "Esc" },
+    SpecialKeySpec { aliases: &["tab"], qt_code: 0x0100_0001, win_vk: 0x09, gpui_name: "tab", gtk_name: "Tab", display: "Tab" },
+    SpecialKeySpec { aliases: &["backspace", "bs"], qt_code: 0x0100_0003, win_vk: 0x08, gpui_name: "backspace", gtk_name: "BackSpace", display: "Backspace" },
+    SpecialKeySpec { aliases: &["return", "enter"], qt_code: 0x0100_0004, win_vk: 0x0D, gpui_name: "enter", gtk_name: "Return", display: "Enter" },
+    SpecialKeySpec { aliases: &["insert", "ins"], qt_code: 0x0100_0006, win_vk: 0x2D, gpui_name: "insert", gtk_name: "Insert", display: "Insert" },
+    SpecialKeySpec { aliases: &["delete", "del"], qt_code: 0x0100_0007, win_vk: 0x2E, gpui_name: "delete", gtk_name: "Delete", display: "Delete" },
+    SpecialKeySpec { aliases: &["home"], qt_code: 0x0100_0010, win_vk: 0x24, gpui_name: "home", gtk_name: "Home", display: "Home" },
+    SpecialKeySpec { aliases: &["end"], qt_code: 0x0100_0011, win_vk: 0x23, gpui_name: "end", gtk_name: "End", display: "End" },
+    SpecialKeySpec { aliases: &["left"], qt_code: 0x0100_0012, win_vk: 0x25, gpui_name: "left", gtk_name: "Left", display: "Left" },
+    SpecialKeySpec { aliases: &["up"], qt_code: 0x0100_0013, win_vk: 0x26, gpui_name: "up", gtk_name: "Up", display: "Up" },
+    SpecialKeySpec { aliases: &["right"], qt_code: 0x0100_0014, win_vk: 0x27, gpui_name: "right", gtk_name: "Right", display: "Right" },
+    SpecialKeySpec { aliases: &["down"], qt_code: 0x0100_0015, win_vk: 0x28, gpui_name: "down", gtk_name: "Down", display: "Down" },
+    SpecialKeySpec { aliases: &["pageup", "pgup", "page_up"], qt_code: 0x0100_0016, win_vk: 0x21, gpui_name: "pageup", gtk_name: "Page_Up", display: "PageUp" },
+    SpecialKeySpec { aliases: &["pagedown", "pgdown", "page_down"], qt_code: 0x0100_0017, win_vk: 0x22, gpui_name: "pagedown", gtk_name: "Page_Down", display: "PageDown" },
 ];
 
 struct KeyToken {
     qt_code: i32,
+    win_vk: u32,
     gpui_name: String,
     gtk_name: String,
     display: String,
@@ -466,6 +477,7 @@ fn split_keybinding_tokens(spec: &str) -> Vec<&str> {
 
 pub fn parse_keybinding(spec: &str) -> Result<ParsedKey> {
     let mut qt_mods: i32 = 0;
+    let mut win_mods: u32 = 0;
     let mut gpui_parts: Vec<String> = Vec::new();
     let mut gtk_mods = String::new();
     let mut display_parts: Vec<String> = Vec::new();
@@ -476,6 +488,7 @@ pub fn parse_keybinding(spec: &str) -> Result<ParsedKey> {
             "alt" => {
                 if (qt_mods & QT_ALT) == 0 {
                     qt_mods |= QT_ALT;
+                    win_mods |= WIN_MOD_ALT;
                     gpui_parts.push("alt".into());
                     gtk_mods.push_str("<Alt>");
                     display_parts.push("Alt".into());
@@ -484,6 +497,7 @@ pub fn parse_keybinding(spec: &str) -> Result<ParsedKey> {
             "shift" => {
                 if (qt_mods & QT_SHIFT) == 0 {
                     qt_mods |= QT_SHIFT;
+                    win_mods |= WIN_MOD_SHIFT;
                     gpui_parts.push("shift".into());
                     gtk_mods.push_str("<Shift>");
                     display_parts.push("Shift".into());
@@ -492,6 +506,7 @@ pub fn parse_keybinding(spec: &str) -> Result<ParsedKey> {
             "ctrl" | "control" => {
                 if (qt_mods & QT_CTRL) == 0 {
                     qt_mods |= QT_CTRL;
+                    win_mods |= WIN_MOD_CONTROL;
                     gpui_parts.push("ctrl".into());
                     gtk_mods.push_str("<Control>");
                     display_parts.push("Ctrl".into());
@@ -500,6 +515,7 @@ pub fn parse_keybinding(spec: &str) -> Result<ParsedKey> {
             "meta" | "super" | "win" | "cmd" => {
                 if (qt_mods & QT_META) == 0 {
                     qt_mods |= QT_META;
+                    win_mods |= WIN_MOD_WIN;
                     gpui_parts.push("super".into());
                     gtk_mods.push_str("<Super>");
                     display_parts.push("Super".into());
@@ -514,6 +530,10 @@ pub fn parse_keybinding(spec: &str) -> Result<ParsedKey> {
     let Some(mut key) = main_key else {
         bail!("missing main key in '{spec}'");
     };
+
+    if key.is_shifted_symbol {
+        win_mods |= WIN_MOD_SHIFT;
+    }
 
     if (qt_mods & QT_SHIFT) != 0 {
         if let Some(shifted_ch) = key.shifted_char
@@ -537,6 +557,8 @@ pub fn parse_keybinding(spec: &str) -> Result<ParsedKey> {
 
     Ok(ParsedKey {
         qt_key: qt_mods | key.qt_code,
+        win_mods,
+        win_vk: key.win_vk,
         gpui_key: gpui_parts.join("-"),
         gtk_accel: format!("{gtk_mods}{}", key.gtk_name),
         display: display_parts.join("+"),
@@ -551,6 +573,7 @@ fn parse_key_token(token: &str) -> Result<KeyToken> {
             let lower = ch.to_ascii_lowercase();
             return Ok(KeyToken {
                 qt_code: upper as i32,
+                win_vk: upper as u32,
                 gpui_name: lower.to_string(),
                 gtk_name: lower.to_string(),
                 display: upper.to_string(),
@@ -562,6 +585,7 @@ fn parse_key_token(token: &str) -> Result<KeyToken> {
             let s = sym.ch.to_string();
             return Ok(KeyToken {
                 qt_code: sym.ch as i32,
+                win_vk: sym.win_vk,
                 gpui_name: s.clone(),
                 gtk_name: sym.gtk_name.to_string(),
                 display: s,
@@ -575,6 +599,7 @@ fn parse_key_token(token: &str) -> Result<KeyToken> {
         let s = sym.ch.to_string();
         return Ok(KeyToken {
             qt_code: sym.ch as i32,
+            win_vk: sym.win_vk,
             gpui_name: s.clone(),
             gtk_name: sym.gtk_name.to_string(),
             display: s,
@@ -586,6 +611,7 @@ fn parse_key_token(token: &str) -> Result<KeyToken> {
     if let Some(special) = SPECIAL_KEYS.iter().find(|k| k.aliases.contains(&token)) {
         return Ok(KeyToken {
             qt_code: special.qt_code,
+            win_vk: special.win_vk,
             gpui_name: special.gpui_name.to_string(),
             gtk_name: special.gtk_name.to_string(),
             display: special.display.to_string(),
@@ -600,6 +626,7 @@ fn parse_key_token(token: &str) -> Result<KeyToken> {
     {
         return Ok(KeyToken {
             qt_code: 0x0100_002f + num,
+            win_vk: 0x6F + (num as u32),
             gpui_name: format!("f{num}"),
             gtk_name: format!("F{num}"),
             display: format!("F{num}"),
@@ -616,21 +643,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_default_keybindings_for_qt_gpui_and_gtk() {
+    fn parses_default_keybindings_for_qt_win_gpui_and_gtk() {
         let cases = [
-            ("Alt+M", QT_ALT | ('M' as i32), "alt-m", "<Alt>m", "Alt+M"),
+            ("Alt+M", QT_ALT | ('M' as i32), WIN_MOD_ALT, 'M' as u32, "alt-m", "<Alt>m", "Alt+M"),
             (
                 "Alt+Shift+N",
                 QT_ALT | QT_SHIFT | ('N' as i32),
+                WIN_MOD_ALT | WIN_MOD_SHIFT,
+                'N' as u32,
                 "alt-shift-n",
                 "<Alt><Shift>n",
                 "Alt+Shift+N",
             ),
-            ("Alt+.", QT_ALT | 0x2E, "alt-.", "<Alt>period", "Alt+."),
-            ("Alt+,", QT_ALT | 0x2C, "alt-,", "<Alt>comma", "Alt+,"),
+            ("Alt+.", QT_ALT | 0x2E, WIN_MOD_ALT, 0xBE, "alt-.", "<Alt>period", "Alt+."),
+            ("Alt+,", QT_ALT | 0x2C, WIN_MOD_ALT, 0xBC, "alt-,", "<Alt>comma", "Alt+,"),
             (
                 "Alt+Shift+.",
                 QT_ALT | 0x3E,
+                WIN_MOD_ALT | WIN_MOD_SHIFT,
+                0xBE,
                 "alt->",
                 "<Alt>greater",
                 "Alt+Shift+.",
@@ -638,6 +669,8 @@ mod tests {
             (
                 "Alt+Shift+,",
                 QT_ALT | 0x3C,
+                WIN_MOD_ALT | WIN_MOD_SHIFT,
+                0xBC,
                 "alt-<",
                 "<Alt>less",
                 "Alt+Shift+,",
@@ -645,15 +678,19 @@ mod tests {
             (
                 "Ctrl+Super+F5",
                 QT_CTRL | QT_META | 0x0100_0034,
+                WIN_MOD_CONTROL | WIN_MOD_WIN,
+                0x74,
                 "ctrl-super-f5",
                 "<Control><Super>F5",
                 "Ctrl+Super+F5",
             ),
         ];
 
-        for (spec, qt, gpui, gtk, disp) in cases {
+        for (spec, qt, wmods, wvk, gpui, gtk, disp) in cases {
             let parsed = parse_keybinding(spec).expect("valid keybinding");
             assert_eq!(parsed.qt_key, qt, "qt_key for {spec}");
+            assert_eq!(parsed.win_mods, wmods, "win_mods for {spec}");
+            assert_eq!(parsed.win_vk, wvk, "win_vk for {spec}");
             assert_eq!(parsed.gpui_key, gpui, "gpui for {spec}");
             assert_eq!(parsed.gtk_accel, gtk, "gtk for {spec}");
             assert_eq!(parsed.display, disp, "display for {spec}");
@@ -666,20 +703,22 @@ mod tests {
     #[test]
     fn parses_shifted_symbols_digits_plus_and_special_keys() {
         let cases = [
-            ("Alt+;", QT_ALT | (';' as i32), "alt-;", "<Alt>semicolon", "Alt+;"),
-            ("Alt+Shift+;", QT_ALT | (':' as i32), "alt-:", "<Alt>colon", "Alt+Shift+;"),
-            ("Alt+:", QT_ALT | (':' as i32), "alt-:", "<Alt>colon", "Alt+:"),
-            ("Alt++", QT_ALT | ('+' as i32), "alt-+", "<Alt>plus", "Alt++"),
-            ("Alt+Plus", QT_ALT | ('+' as i32), "alt-+", "<Alt>plus", "Alt++"),
-            ("Alt+Shift+1", QT_ALT | ('!' as i32), "alt-!", "<Alt>exclam", "Alt+Shift+1"),
-            ("Ctrl+Backspace", QT_CTRL | 0x0100_0003, "ctrl-backspace", "<Control>BackSpace", "Ctrl+Backspace"),
-            ("Ctrl+F24", QT_CTRL | (0x0100_002f + 24), "ctrl-f24", "<Control>F24", "Ctrl+F24"),
+            ("Alt+;", QT_ALT | (';' as i32), WIN_MOD_ALT, 0xBA, "alt-;", "<Alt>semicolon", "Alt+;"),
+            ("Alt+Shift+;", QT_ALT | (':' as i32), WIN_MOD_ALT | WIN_MOD_SHIFT, 0xBA, "alt-:", "<Alt>colon", "Alt+Shift+;"),
+            ("Alt+:", QT_ALT | (':' as i32), WIN_MOD_ALT | WIN_MOD_SHIFT, 0xBA, "alt-:", "<Alt>colon", "Alt+:"),
+            ("Alt++", QT_ALT | ('+' as i32), WIN_MOD_ALT | WIN_MOD_SHIFT, 0xBB, "alt-+", "<Alt>plus", "Alt++"),
+            ("Alt+Plus", QT_ALT | ('+' as i32), WIN_MOD_ALT | WIN_MOD_SHIFT, 0xBB, "alt-+", "<Alt>plus", "Alt++"),
+            ("Alt+Shift+1", QT_ALT | ('!' as i32), WIN_MOD_ALT | WIN_MOD_SHIFT, 0x31, "alt-!", "<Alt>exclam", "Alt+Shift+1"),
+            ("Ctrl+Backspace", QT_CTRL | 0x0100_0003, WIN_MOD_CONTROL, 0x08, "ctrl-backspace", "<Control>BackSpace", "Ctrl+Backspace"),
+            ("Ctrl+F24", QT_CTRL | (0x0100_002f + 24), WIN_MOD_CONTROL, 0x87, "ctrl-f24", "<Control>F24", "Ctrl+F24"),
         ];
 
-        for (spec, qt, gpui, gtk, disp) in cases {
+        for (spec, qt, wmods, wvk, gpui, gtk, disp) in cases {
             let parsed =
                 parse_keybinding(spec).unwrap_or_else(|e| panic!("failed to parse '{spec}': {e}"));
             assert_eq!(parsed.qt_key, qt, "qt_key for {spec}");
+            assert_eq!(parsed.win_mods, wmods, "win_mods for {spec}");
+            assert_eq!(parsed.win_vk, wvk, "win_vk for {spec}");
             assert_eq!(parsed.gpui_key, gpui, "gpui for {spec}");
             assert_eq!(parsed.gtk_accel, gtk, "gtk for {spec}");
             assert_eq!(parsed.display, disp, "display for {spec}");

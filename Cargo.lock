@@ -3176,6 +3176,7 @@ dependencies = [
  "media-gpui-overlay",
  "media-linux-mpris",
  "media-win-smtc",
+ "windows",
  "zbus",
 ]
 

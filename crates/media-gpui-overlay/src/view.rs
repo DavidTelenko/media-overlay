@@ -61,31 +61,19 @@ actions!(media_overlay_volume, [VolumeUpAction, VolumeDownAction]);
 /// Minimal invisible 1x1 keeper window that keeps GPUI's graphics context pre-warmed
 /// without appearing in the taskbar, dock, or window switcher.
 struct KeeperView {
-    window_guard: OverlayWindowGuard,
-    unmap_pending: bool,
+    _window_guard: OverlayWindowGuard,
 }
 
 impl KeeperView {
     fn new(window: &mut Window) -> Self {
         Self {
-            window_guard: OverlayWindowGuard::attach(window, true),
-            unmap_pending: false,
+            _window_guard: OverlayWindowGuard::attach(window, true),
         }
     }
 }
 
 impl Render for KeeperView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.unmap_pending {
-            self.unmap_pending = true;
-            cx.spawn(async move |this, cx| {
-                let _ = this.update(cx, |view, _cx| {
-                    view.unmap_pending = false;
-                    view.window_guard.unmap_keeper_surface();
-                });
-            })
-            .detach();
-        }
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         div().size_full().bg(rgba(0x0000_0000))
     }
 }

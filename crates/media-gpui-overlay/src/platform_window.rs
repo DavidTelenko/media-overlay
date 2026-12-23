@@ -51,9 +51,8 @@ impl OverlayWindowGuard {
     pub(crate) fn attach(window: &Window, is_keeper: bool) -> Self {
         #[cfg(target_os = "linux")]
         {
-            let _ = is_keeper;
             Self {
-                inner: linux::WaylandTaskbarGuard::attach(window),
+                inner: linux::WaylandTaskbarGuard::attach(window, is_keeper),
             }
         }
         #[cfg(target_os = "windows")]
@@ -74,15 +73,6 @@ impl OverlayWindowGuard {
         #[cfg(target_os = "windows")]
         if let Some(inner) = &self.inner {
             inner.reapply();
-        }
-    }
-
-    /// Unmaps the pre-warmed keeper surface on Wayland so it never appears in any dock,
-    /// taskbar, or overview across GNOME, KDE, wlroots, or other Wayland compositors.
-    pub(crate) fn unmap_keeper_surface(&self) {
-        #[cfg(target_os = "linux")]
-        if let Some(inner) = &self.inner {
-            inner.unmap_surface();
         }
     }
 
@@ -111,7 +101,7 @@ mod linux {
     use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
     use wayland_backend::client::ObjectId;
     use wayland_backend::sys::client::Backend;
-    use wayland_client::protocol::{wl_registry, wl_surface};
+    use wayland_client::protocol::{wl_compositor, wl_region, wl_registry, wl_surface};
     use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, delegate_noop};
     use wayland_protocols_plasma::plasma_shell::client::{
         org_kde_plasma_shell, org_kde_plasma_surface,
@@ -123,6 +113,7 @@ mod linux {
     };
 
     struct RegistryState {
+        compositor: Option<wl_compositor::WlCompositor>,
         plasma_shell: Option<(org_kde_plasma_shell::OrgKdePlasmaShell, u32)>,
     }
 
@@ -140,32 +131,40 @@ mod linux {
                 interface,
                 version,
             } = event
-                && interface == org_kde_plasma_shell::OrgKdePlasmaShell::interface().name
-                && state.plasma_shell.is_none()
             {
-                let bind_version = plasma_shell_bind_version(version);
-                let shell = registry.bind::<org_kde_plasma_shell::OrgKdePlasmaShell, _, _>(
-                    name,
-                    bind_version,
-                    qh,
-                    (),
-                );
-                state.plasma_shell = Some((shell, bind_version));
+                if interface == wl_compositor::WlCompositor::interface().name
+                    && state.compositor.is_none()
+                {
+                    let comp = registry.bind::<wl_compositor::WlCompositor, _, _>(name, 1, qh, ());
+                    state.compositor = Some(comp);
+                } else if interface == org_kde_plasma_shell::OrgKdePlasmaShell::interface().name
+                    && state.plasma_shell.is_none()
+                {
+                    let bind_version = plasma_shell_bind_version(version);
+                    let shell = registry.bind::<org_kde_plasma_shell::OrgKdePlasmaShell, _, _>(
+                        name,
+                        bind_version,
+                        qh,
+                        (),
+                    );
+                    state.plasma_shell = Some((shell, bind_version));
+                }
             }
         }
     }
 
+    delegate_noop!(RegistryState: ignore wl_compositor::WlCompositor);
+    delegate_noop!(RegistryState: ignore wl_region::WlRegion);
     delegate_noop!(RegistryState: ignore org_kde_plasma_shell::OrgKdePlasmaShell);
     delegate_noop!(RegistryState: ignore org_kde_plasma_surface::OrgKdePlasmaSurface);
 
     pub(super) struct WaylandTaskbarGuard {
         conn: Connection,
-        surface: wl_surface::WlSurface,
         plasma_surface: Option<org_kde_plasma_surface::OrgKdePlasmaSurface>,
     }
 
     impl WaylandTaskbarGuard {
-        pub(super) fn attach(window: &gpui::Window) -> Option<Self> {
+        pub(super) fn attach(window: &gpui::Window, is_keeper: bool) -> Option<Self> {
             let display_handle = HasDisplayHandle::display_handle(window).ok()?;
             let window_handle = HasWindowHandle::window_handle(window).ok()?;
 
@@ -191,11 +190,24 @@ mod linux {
 
             let mut event_queue = conn.new_event_queue::<RegistryState>();
             let qh = event_queue.handle();
-            let mut state = RegistryState { plasma_shell: None };
+            let mut state = RegistryState {
+                compositor: None,
+                plasma_shell: None,
+            };
             let _registry = conn.display().get_registry(&qh, ());
 
             let plasma_surface = if event_queue.roundtrip(&mut state).is_ok() {
-                state.plasma_shell.map(|(shell, ver)| {
+                // Keep the 1x1 transparent keeper click-through without detaching its buffer
+                // (unmapping a GPUI-managed xdg_surface via attach(None) violates xdg-shell
+                // when GPUI presents subsequent frames without a new configure cycle).
+                if is_keeper
+                    && let Some(compositor) = &state.compositor
+                {
+                    let empty_region = compositor.create_region(&qh, ());
+                    surface.set_input_region(Some(&empty_region));
+                    empty_region.destroy();
+                }
+                let ps = state.plasma_shell.map(|(shell, ver)| {
                     let ps = shell.get_surface(&surface, &qh, ());
                     if plasma_shell_supports_skip_taskbar(ver) {
                         ps.set_skip_taskbar(1);
@@ -203,24 +215,18 @@ mod linux {
                     if plasma_shell_supports_skip_switcher(ver) {
                         ps.set_skip_switcher(1);
                     }
-                    let _ = conn.flush();
                     ps
-                })
+                });
+                let _ = conn.flush();
+                ps
             } else {
                 None
             };
 
             Some(Self {
                 conn,
-                surface,
                 plasma_surface,
             })
-        }
-
-        pub(super) fn unmap_surface(&self) {
-            self.surface.attach(None, 0, 0);
-            self.surface.commit();
-            let _ = self.conn.flush();
         }
 
         pub(super) fn release(&mut self) {

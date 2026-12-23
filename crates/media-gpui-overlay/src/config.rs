@@ -161,7 +161,7 @@ pub fn config_path() -> PathBuf {
         let base = std::env::var("APPDATA")
             .or_else(|_| std::env::var("LOCALAPPDATA"))
             .unwrap_or_else(|_| ".".to_string());
-        return PathBuf::from(base).join("media-ctl").join("config.toml");
+        PathBuf::from(base).join("media-ctl").join("config.toml")
     }
 
     #[cfg(not(windows))]

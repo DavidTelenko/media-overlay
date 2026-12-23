@@ -12,12 +12,38 @@ $DestExe = Join-Path $InstallDir "media-ctl.exe"
 $RunKeyPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
 $RunValueName = "media-ctl"
 
+# Locate fxc.exe for gpui's release HLSL shader precompilation, or fall back to runtime shader compilation.
+$FxcPath = $null
+if (-not [string]::IsNullOrWhiteSpace($env:GPUI_FXC_PATH) -and (Test-Path $env:GPUI_FXC_PATH)) {
+    $FxcPath = $env:GPUI_FXC_PATH
+} else {
+    $FxcCmd = Get-Command "fxc.exe" -ErrorAction SilentlyContinue
+    if ($FxcCmd) {
+        $FxcPath = $FxcCmd.Source
+    } else {
+        $KitFxc = Get-ChildItem -Path "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\fxc.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+        if ($KitFxc) {
+            $FxcPath = $KitFxc.FullName
+            $env:GPUI_FXC_PATH = $FxcPath
+        }
+    }
+}
+
+$PrevDebugAssertions = $env:CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS
+if (-not $FxcPath) {
+    Write-Host "==> fxc.exe (Windows SDK) not found; enabling runtime HLSL shader compilation for release build."
+    $env:CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS = "true"
+}
+
 Write-Host "==> Building media-ctl (release, without 'volume' feature)..."
 Push-Location $RepoDir
 try {
     cargo build -p media-ctl --release --no-default-features --features overlay
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 } finally {
+    $env:CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS = $PrevDebugAssertions
     Pop-Location
 }
 

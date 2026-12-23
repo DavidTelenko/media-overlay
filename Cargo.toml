@@ -15,7 +15,6 @@ default-members = [
 [workspace.package]
 version = "0.2.0"
 edition = "2024"
-description = "Cross-platform playerctl-compatible media CLI and GPUI overlay"
 
 [workspace.dependencies]
 anyhow = "1"

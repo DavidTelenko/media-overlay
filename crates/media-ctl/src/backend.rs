@@ -1,8 +1,3 @@
-#[cfg(all(target_os = "windows", feature = "volume"))]
-compile_error!(
-    "the `volume` feature is not supported on Windows SMTC/GSMTC; build without `--features volume`"
-);
-
 use std::sync::mpsc::Receiver;
 
 use anyhow::Result;
@@ -92,7 +87,7 @@ impl MediaBackend for PlatformBackend {
     }
 }
 
-#[cfg(all(target_os = "linux", feature = "volume"))]
+#[cfg(feature = "volume")]
 impl VolumeControl for PlatformBackend {
     fn get_volume(&self, player_id: &str) -> Result<f64> {
         self.inner.get_volume(player_id)

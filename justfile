@@ -47,8 +47,10 @@ check:
 check:
     cargo check -p media-core --no-default-features
     cargo check -p media-win-smtc --no-default-features
+    cargo check -p media-win-smtc --features volume
     cargo check -p media-gpui-overlay --no-default-features
     cargo check -p media-ctl --no-default-features
     cargo check -p media-ctl --no-default-features --features overlay
-    cargo clippy -p media-core -p media-win-smtc -p media-gpui-overlay -p media-ctl --all-targets --no-default-features --features overlay -- -D warnings
-    cargo test -p media-core -p media-win-smtc -p media-gpui-overlay -p media-ctl --no-default-features --features overlay
+    cargo check -p media-ctl --no-default-features --features overlay,volume
+    cargo clippy -p media-core -p media-win-smtc -p media-gpui-overlay -p media-ctl --all-targets --no-default-features --features overlay,volume -- -D warnings
+    cargo test -p media-core -p media-win-smtc -p media-gpui-overlay -p media-ctl --no-default-features --features overlay,volume

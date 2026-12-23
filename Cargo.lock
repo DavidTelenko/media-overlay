@@ -3188,8 +3188,10 @@ dependencies = [
  "async-channel 2.5.0",
  "gpui",
  "media-core",
+ "raw-window-handle",
  "serde",
  "toml 0.8.23",
+ "windows",
 ]
 
 [[package]]

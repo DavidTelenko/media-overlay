@@ -37,10 +37,10 @@ if (-not $FxcPath) {
     $env:CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS = "true"
 }
 
-Write-Host "==> Building media-ctl (release, without 'volume' feature)..."
+Write-Host "==> Building media-ctl (release, overlay + volume)..."
 Push-Location $RepoDir
 try {
-    cargo build -p media-ctl --release --no-default-features --features overlay
+    cargo build -p media-ctl --release --no-default-features --features overlay,volume
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 } finally {
     $env:CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS = $PrevDebugAssertions

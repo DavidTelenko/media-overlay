@@ -9,9 +9,14 @@ name = "media-ctl"
 path = "src/main.rs"
 
 [features]
-default = ["overlay"]
+default = ["overlay", "volume"]
 overlay = ["dep:media-gpui-overlay"]
-volume = ["media-core/volume", "media-gpui-overlay?/volume", "media-linux-mpris/volume"]
+volume = [
+    "media-core/volume",
+    "media-gpui-overlay?/volume",
+    "media-linux-mpris/volume",
+    "media-win-smtc/volume",
+]
 
 [dependencies]
 anyhow.workspace = true

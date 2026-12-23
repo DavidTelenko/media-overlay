@@ -566,6 +566,11 @@ fn snapshot_session(session: &GlobalSystemMediaTransportControlsSession) -> Opti
         }
     }
 
+    #[cfg(feature = "volume")]
+    let (volume, muted) = crate::volume::query_app_volume(&aumid)
+        .map(|(v, m)| (Some(v), m))
+        .unwrap_or((None, false));
+
     Some(PlayerSnapshot {
         id: format!("smtc:{aumid}"),
         app_key: app_key.clone(),
@@ -579,6 +584,12 @@ fn snapshot_session(session: &GlobalSystemMediaTransportControlsSession) -> Opti
         can_seek,
         icon_path,
         icon_glyph: app_glyph(&app_key),
+        #[cfg(feature = "volume")]
+        volume,
+        #[cfg(feature = "volume")]
+        muted,
+        #[cfg(feature = "volume")]
+        sink_input_id: None,
     })
 }
 

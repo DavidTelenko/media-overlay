@@ -10,10 +10,10 @@ $DevBinDir = Join-Path $env:LOCALAPPDATA "Programs\media-ctl"
 $TargetExe = Join-Path $RepoDir "target\fast-dev\media-ctl.exe"
 $DestExe = Join-Path $DevBinDir "media-ctl.exe"
 
-Write-Host "==> Building media-ctl (fast-dev, without 'volume' feature)..."
+Write-Host "==> Building media-ctl (fast-dev, overlay + volume)..."
 Push-Location $RepoDir
 try {
-    cargo build -p media-ctl --profile fast-dev --no-default-features --features overlay
+    cargo build -p media-ctl --profile fast-dev --no-default-features --features overlay,volume
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 } finally {
     Pop-Location

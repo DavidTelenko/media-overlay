@@ -72,6 +72,7 @@ pub struct DaemonState {
     pub items: Vec<PlayerSnapshot>,
     pub saved_target: Option<SavedTarget>,
     pub popup: Option<WindowHandle<MediaOverlayView>>,
+    pub popup_visible: bool,
     pub popup_opened_at: Option<Instant>,
     pub last_refresh: Instant,
     pub toast: Option<(String, Instant)>,
@@ -94,11 +95,16 @@ impl DaemonState {
             items,
             saved_target,
             popup: None,
+            popup_visible: false,
             popup_opened_at: None,
             last_refresh: Instant::now(),
             toast: None,
             quit_on_close,
         }
+    }
+
+    fn is_popup_visible(&self) -> bool {
+        self.popup.is_some() && self.popup_visible
     }
 
     fn active_toast(&self) -> Option<&str> {
@@ -282,7 +288,21 @@ fn status_icon_path(status: PlaybackStatus) -> &'static str {
 
 fn dismiss_popup(window: &mut Window, cx: &mut App) {
     let quit = cx.global::<DaemonState>().quit_on_close;
-    cx.global_mut::<DaemonState>().popup = None;
+    #[cfg(windows)]
+    if !quit {
+        let st = cx.global_mut::<DaemonState>();
+        st.popup_visible = false;
+        st.popup_opened_at = None;
+        win_window::hide_popup(window);
+        return;
+    }
+
+    {
+        let st = cx.global_mut::<DaemonState>();
+        st.popup = None;
+        st.popup_visible = false;
+        st.popup_opened_at = None;
+    }
     window.remove_window();
     if quit {
         cx.quit();
@@ -852,32 +872,140 @@ fn sync_popup_window_size(window: &mut Window, item_count: usize) {
     }
 }
 
-fn open_popup_window(cx: &mut App) {
-    if let Some(handle) = cx.global::<DaemonState>().popup {
-        let alive = handle
-            .update(cx, |view, window, cx| {
-                cx.activate(true);
-                window.activate_window();
-                window.focus(&view.focus_handle);
-                cx.notify();
-            })
-            .is_ok();
-        if alive {
-            return;
+#[cfg(windows)]
+mod win_window {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+
+    use gpui::Window;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::{
+        DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY,
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmExtendFrameIntoClientArea,
+        DwmSetWindowAttribute,
+    };
+    use windows::Win32::UI::Controls::MARGINS;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_STYLE, GetWindowLongPtrW, HWND_TOPMOST, SW_HIDE, SW_SHOW, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_BORDER, WS_CAPTION, WS_DLGFRAME,
+        WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    };
+
+    fn hwnd_from_window(window: &Window) -> Option<HWND> {
+        let handle = HasWindowHandle::window_handle(window).ok()?;
+        match handle.as_raw() {
+            RawWindowHandle::Win32(win32) => Some(HWND(win32.hwnd.get() as *mut c_void)),
+            _ => None,
         }
-        cx.global_mut::<DaemonState>().popup = None;
     }
 
+    /// Strips the native Windows frame, 1px DWM border, and rectangular DWM drop shadow
+    /// so only the GPUI-rendered rounded card is visible on the transparent DirectComposition surface.
+    pub(super) fn configure_borderless_popup(window: &Window) {
+        let Some(hwnd) = hwnd_from_window(window) else {
+            return;
+        };
+        // SAFETY: hwnd is a valid live Win32 window handle owned by this process.
+        unsafe {
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            let stripped = style
+                & !(WS_CAPTION.0 as isize
+                    | WS_THICKFRAME.0 as isize
+                    | WS_BORDER.0 as isize
+                    | WS_DLGFRAME.0 as isize
+                    | WS_SYSMENU.0 as isize
+                    | WS_MINIMIZEBOX.0 as isize
+                    | WS_MAXIMIZEBOX.0 as isize);
+            SetWindowLongPtrW(hwnd, GWL_STYLE, stripped | (WS_POPUP.0 as isize));
+
+            let ncrp: u32 = DWMNCRP_DISABLED.0 as u32;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_NCRENDERING_POLICY,
+                (&raw const ncrp).cast(),
+                size_of::<u32>() as u32,
+            );
+
+            let corner: u32 = DWMWCP_DONOTROUND.0 as u32;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&raw const corner).cast(),
+                size_of::<u32>() as u32,
+            );
+
+            let border_none: u32 = DWMWA_COLOR_NONE;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                (&raw const border_none).cast(),
+                size_of::<u32>() as u32,
+            );
+
+            let margins = MARGINS {
+                cxLeftWidth: 0,
+                cxRightWidth: 0,
+                cyTopHeight: 0,
+                cyBottomHeight: 0,
+            };
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+
+    pub(super) fn show_and_focus_popup(window: &Window) {
+        let Some(hwnd) = hwnd_from_window(window) else {
+            return;
+        };
+        // SAFETY: hwnd is a valid live Win32 window handle owned by this process.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+
+    pub(super) fn hide_popup(window: &Window) {
+        let Some(hwnd) = hwnd_from_window(window) else {
+            return;
+        };
+        // SAFETY: hwnd is a valid live Win32 window handle owned by this process.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+}
+
+fn popup_window_options(cx: &mut App, show: bool, focus: bool) -> WindowOptions {
     let count = cx.global::<DaemonState>().items.len();
     let win_size = overlay_size(count);
     let primary_display = cx.primary_display().map(|d| d.id());
     let bounds = WindowBounds::Windowed(Bounds::centered(primary_display, win_size, cx));
 
-    let opts = WindowOptions {
+    WindowOptions {
         window_bounds: Some(bounds),
         titlebar: None,
-        focus: true,
-        show: true,
+        focus,
+        show,
         kind: WindowKind::PopUp,
         is_movable: true,
         is_resizable: false,
@@ -888,16 +1016,87 @@ fn open_popup_window(cx: &mut App) {
         window_min_size: Some(overlay_size(1)),
         app_id: Some("media-overlay".into()),
         ..Default::default()
-    };
+    }
+}
 
+#[cfg(windows)]
+fn prewarm_popup_window(cx: &mut App) {
+    let opts = popup_window_options(cx, false, false);
     match cx.open_window(opts, |window, cx| {
+        win_window::configure_borderless_popup(window);
         cx.new(|cx| MediaOverlayView::new(window, cx))
     }) {
         Ok(handle) => {
             let st = cx.global_mut::<DaemonState>();
             st.popup = Some(handle);
+            st.popup_visible = false;
+            st.popup_opened_at = None;
+        }
+        Err(err) => {
+            eprintln!("[media-ctl] failed to pre-warm popup window: {err:#}");
+        }
+    }
+}
+
+fn open_popup_window(cx: &mut App) {
+    if let Some(handle) = cx.global::<DaemonState>().popup {
+        let count = cx.global::<DaemonState>().items.len();
+        let saved_idx = cx
+            .global::<DaemonState>()
+            .saved_target
+            .as_ref()
+            .and_then(|s| s.find_index(&cx.global::<DaemonState>().items))
+            .unwrap_or(0);
+        let was_visible = cx.global::<DaemonState>().popup_visible;
+
+        let alive = handle
+            .update(cx, |view, window, cx| {
+                if !was_visible {
+                    view.cursor = saved_idx;
+                    view.opened_at = Instant::now();
+                    view.ensure_cursor_visible(count);
+                    sync_popup_window_size(window, count);
+                }
+                #[cfg(windows)]
+                {
+                    win_window::configure_borderless_popup(window);
+                    win_window::show_and_focus_popup(window);
+                }
+                cx.activate(true);
+                window.activate_window();
+                window.focus(&view.focus_handle);
+                cx.notify();
+            })
+            .is_ok();
+        if alive {
+            let st = cx.global_mut::<DaemonState>();
+            st.popup_visible = true;
+            if !was_visible {
+                st.popup_opened_at = Some(Instant::now());
+                spawn_live_progress_ticker(cx);
+            }
+            return;
+        }
+        let st = cx.global_mut::<DaemonState>();
+        st.popup = None;
+        st.popup_visible = false;
+    }
+
+    let opts = popup_window_options(cx, true, true);
+
+    match cx.open_window(opts, |window, cx| {
+        #[cfg(windows)]
+        win_window::configure_borderless_popup(window);
+        cx.new(|cx| MediaOverlayView::new(window, cx))
+    }) {
+        Ok(handle) => {
+            let st = cx.global_mut::<DaemonState>();
+            st.popup = Some(handle);
+            st.popup_visible = true;
             st.popup_opened_at = Some(Instant::now());
             let _ = handle.update(cx, |view, window, cx| {
+                #[cfg(windows)]
+                win_window::show_and_focus_popup(window);
                 cx.activate(true);
                 window.activate_window();
                 window.focus(&view.focus_handle);
@@ -919,7 +1118,7 @@ fn spawn_live_progress_ticker(cx: &mut App) {
                 .await;
 
             let is_open = cx
-                .update(|cx| cx.global::<DaemonState>().popup.is_some())
+                .update(|cx| cx.global::<DaemonState>().is_popup_visible())
                 .unwrap_or(false);
             if !is_open {
                 break;
@@ -935,7 +1134,9 @@ fn spawn_live_progress_ticker(cx: &mut App) {
                 .update(|cx| {
                     let count = items.len();
                     cx.global_mut::<DaemonState>().apply_discovered(items);
-                    if let Some(handle) = cx.global::<DaemonState>().popup {
+                    if cx.global::<DaemonState>().is_popup_visible()
+                        && let Some(handle) = cx.global::<DaemonState>().popup
+                    {
                         handle
                             .update(cx, |view, window, cx| {
                                 sync_popup_window_size(window, count);
@@ -957,8 +1158,29 @@ fn spawn_live_progress_ticker(cx: &mut App) {
 }
 
 fn close_popup_window(cx: &mut App) -> bool {
+    #[cfg(windows)]
+    {
+        let st = cx.global_mut::<DaemonState>();
+        if !st.quit_on_close {
+            if !st.is_popup_visible() {
+                return false;
+            }
+            st.popup_visible = false;
+            st.popup_opened_at = None;
+            if let Some(handle) = st.popup {
+                return handle
+                    .update(cx, |_view, window, _cx| {
+                        win_window::hide_popup(window);
+                    })
+                    .is_ok();
+            }
+            return false;
+        }
+    }
+
     let (handle, opened_at) = {
         let st = cx.global_mut::<DaemonState>();
+        st.popup_visible = false;
         (st.popup.take(), st.popup_opened_at.take())
     };
     let Some(handle) = handle else {
@@ -1045,7 +1267,7 @@ fn handle_command(cmd: OverlayCommand, cx: &mut App) {
                 if let Err(err) = controller.toggle_playback(&target) {
                     eprintln!("[media-ctl] play-pause error: {err:#}");
                 }
-                if cx.global::<DaemonState>().popup.is_some() {
+                if cx.global::<DaemonState>().is_popup_visible() {
                     spawn_async_refresh(cx);
                 }
             }
@@ -1056,7 +1278,7 @@ fn handle_command(cmd: OverlayCommand, cx: &mut App) {
                 if let Err(err) = controller.next_track(&target) {
                     eprintln!("[media-ctl] next error: {err:#}");
                 }
-                if cx.global::<DaemonState>().popup.is_some() {
+                if cx.global::<DaemonState>().is_popup_visible() {
                     spawn_async_refresh(cx);
                 }
             }
@@ -1067,7 +1289,7 @@ fn handle_command(cmd: OverlayCommand, cx: &mut App) {
                 if let Err(err) = controller.prev_track(&target) {
                     eprintln!("[media-ctl] previous error: {err:#}");
                 }
-                if cx.global::<DaemonState>().popup.is_some() {
+                if cx.global::<DaemonState>().is_popup_visible() {
                     spawn_async_refresh(cx);
                 }
             }
@@ -1079,7 +1301,7 @@ fn handle_command(cmd: OverlayCommand, cx: &mut App) {
                 if let Err(err) = controller.seek(&target, secs) {
                     eprintln!("[media-ctl] seek forward error: {err:#}");
                 }
-                if cx.global::<DaemonState>().popup.is_some() {
+                if cx.global::<DaemonState>().is_popup_visible() {
                     spawn_async_refresh(cx);
                 }
             }
@@ -1091,7 +1313,7 @@ fn handle_command(cmd: OverlayCommand, cx: &mut App) {
                 if let Err(err) = controller.seek(&target, -secs) {
                     eprintln!("[media-ctl] seek backward error: {err:#}");
                 }
-                if cx.global::<DaemonState>().popup.is_some() {
+                if cx.global::<DaemonState>().is_popup_visible() {
                     spawn_async_refresh(cx);
                 }
             }
@@ -1297,6 +1519,9 @@ pub fn run_prewarmed_overlay_daemon(
                 ..Default::default()
             };
             let _keeper = cx.open_window(keeper_opts, |_window, cx| cx.new(|_| KeeperView));
+
+            #[cfg(windows)]
+            prewarm_popup_window(cx);
 
             eprintln!("[media-ctl] pre-warmed GPUI overlay daemon running");
 

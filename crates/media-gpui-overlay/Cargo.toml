@@ -24,6 +24,7 @@ raw-window-handle = "0.6"
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
     "Win32_UI_Controls",
     "Win32_UI_WindowsAndMessaging",
 ] }

@@ -192,6 +192,8 @@ impl MediaOverlayView {
         let bounds_subscription = cx.observe_window_bounds(window, |_view, window, cx| {
             let count = cx.global::<DaemonState>().items.len();
             sync_popup_window_size(window, count);
+            #[cfg(windows)]
+            win_window::center_popup(window, false);
             cx.notify();
         });
         Self {
@@ -857,6 +859,18 @@ fn should_defer_maximized_frame(is_fullscreen: bool, is_maximized: bool, elapsed
     (is_fullscreen || is_maximized) && elapsed < UNMAXIMIZE_GRACE_PERIOD
 }
 
+#[cfg(any(windows, test))]
+fn centered_origin(work: (i32, i32, i32, i32), win_size: (i32, i32)) -> (i32, i32) {
+    let (left, top, right, bottom) = work;
+    let work_w = (right - left).max(0);
+    let work_h = (bottom - top).max(0);
+    let win_w = win_size.0.max(0);
+    let win_h = win_size.1.max(0);
+    let x = left + (work_w - win_w).max(0) / 2;
+    let y = top + (work_h - win_h).max(0) / 2;
+    (x, y)
+}
+
 fn sync_popup_window_size(window: &mut Window, item_count: usize) {
     match plan_popup_size_action(
         window.is_fullscreen(),
@@ -868,7 +882,11 @@ fn sync_popup_window_size(window: &mut Window, item_count: usize) {
         PopupSizeAction::ExitFullscreen => window.toggle_fullscreen(),
         #[cfg(target_os = "linux")]
         PopupSizeAction::Unmaximize => window.zoom_window(),
-        PopupSizeAction::Resize(target) => window.resize(target),
+        PopupSizeAction::Resize(target) => {
+            window.resize(target);
+            #[cfg(windows)]
+            win_window::center_popup(window, false);
+        }
     }
 }
 
@@ -880,20 +898,26 @@ mod win_window {
 
     use gpui::Window;
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Foundation::{HWND, POINT, RECT};
     use windows::Win32::Graphics::Dwm::{
         DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY,
         DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmExtendFrameIntoClientArea,
         DwmSetWindowAttribute,
     };
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
+        MONITORINFO, MonitorFromPoint, MonitorFromWindow,
+    };
     use windows::Win32::UI::Controls::MARGINS;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GWL_STYLE, GetForegroundWindow, GetWindowLongPtrW, HWND_TOPMOST, IsWindow,
-        IsWindowVisible, SW_HIDE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-        ShowWindow, WS_BORDER, WS_CAPTION, WS_DLGFRAME, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
-        WS_SYSMENU, WS_THICKFRAME,
+        GWL_STYLE, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
+        HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible, SW_HIDE, SW_SHOW, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_BORDER, WS_CAPTION, WS_DLGFRAME,
+        WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
     };
+
+    use super::centered_origin;
 
     static PREV_FOREGROUND: AtomicIsize = AtomicIsize::new(0);
 
@@ -902,6 +926,80 @@ mod win_window {
         match handle.as_raw() {
             RawWindowHandle::Win32(win32) => Some(HWND(win32.hwnd.get() as *mut c_void)),
             _ => None,
+        }
+    }
+
+    unsafe fn target_monitor(hwnd: HWND, prefer_active: bool) -> HMONITOR {
+        if prefer_active {
+            // SAFETY: Win32 window/cursor queries on valid handles or out-pointers.
+            unsafe {
+                let fg = GetForegroundWindow();
+                if !fg.0.is_null()
+                    && fg != hwnd
+                    && IsWindow(Some(fg)).as_bool()
+                    && IsWindowVisible(fg).as_bool()
+                    && !IsIconic(fg).as_bool()
+                {
+                    return MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+                }
+                let mut cursor = POINT::default();
+                if GetCursorPos(&mut cursor).is_ok() {
+                    return MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY);
+                }
+            }
+        }
+        // SAFETY: hwnd is a valid live Win32 window handle owned by this process.
+        unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY) }
+    }
+
+    unsafe fn compute_centered_pos(hwnd: HWND, prefer_active: bool) -> Option<(i32, i32, RECT)> {
+        // SAFETY: hwnd is a valid live Win32 window handle; structs are initialized with cbSize.
+        unsafe {
+            let mut rect = RECT::default();
+            GetWindowRect(hwnd, &mut rect).ok()?;
+            let win_w = rect.right - rect.left;
+            let win_h = rect.bottom - rect.top;
+            if win_w <= 0 || win_h <= 0 {
+                return None;
+            }
+            let hmon = target_monitor(hwnd, prefer_active);
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !GetMonitorInfoW(hmon, &mut info).as_bool() {
+                return None;
+            }
+            let work = (
+                info.rcWork.left,
+                info.rcWork.top,
+                info.rcWork.right,
+                info.rcWork.bottom,
+            );
+            let (x, y) = centered_origin(work, (win_w, win_h));
+            Some((x, y, rect))
+        }
+    }
+
+    pub(super) fn center_popup(window: &Window, prefer_active: bool) {
+        let Some(hwnd) = hwnd_from_window(window) else {
+            return;
+        };
+        // SAFETY: hwnd is a valid live Win32 window handle owned by this process.
+        unsafe {
+            if let Some((x, y, rect)) = compute_centered_pos(hwnd, prefer_active)
+                && (rect.left != x || rect.top != y)
+            {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    x,
+                    y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
         }
     }
 
@@ -981,16 +1079,28 @@ mod win_window {
             if !prev.0.is_null() && prev != hwnd {
                 PREV_FOREGROUND.store(prev.0 as isize, Ordering::Release);
             }
+            if let Some((x, y, _)) = compute_centered_pos(hwnd, true) {
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOPMOST),
+                    x,
+                    y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+            } else {
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+            }
             let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = SetWindowPos(
-                hwnd,
-                Some(HWND_TOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-            );
             let _ = SetForegroundWindow(hwnd);
         }
     }
@@ -1042,6 +1152,7 @@ fn prewarm_popup_window(cx: &mut App) {
     let opts = popup_window_options(cx, false, false);
     match cx.open_window(opts, |window, cx| {
         win_window::configure_borderless_popup(window);
+        win_window::center_popup(window, false);
         cx.new(|cx| MediaOverlayView::new(window, cx))
     }) {
         Ok(handle) => {
@@ -1740,5 +1851,23 @@ mod tests {
             assert_eq!(sz.width, min_sz.width);
             assert!(sz.height >= min_sz.height);
         }
+    }
+
+    #[test]
+    fn centered_origin_centers_across_primary_offset_and_small_monitors() {
+        // Primary 1920x1080 with 40px taskbar
+        assert_eq!(centered_origin((0, 0, 1920, 1040), (510, 340)), (705, 350));
+        // Secondary monitor to the left (negative coordinates)
+        assert_eq!(
+            centered_origin((-1920, 0, 0, 1040), (510, 340)),
+            (-1215, 350)
+        );
+        // Secondary monitor to the right and vertically offset
+        assert_eq!(
+            centered_origin((1920, 200, 4480, 1600), (510, 340)),
+            (2945, 730)
+        );
+        // Window larger than monitor work area clamps to top-left of work area
+        assert_eq!(centered_origin((100, 50, 400, 300), (510, 340)), (100, 50));
     }
 }

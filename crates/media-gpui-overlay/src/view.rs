@@ -876,6 +876,7 @@ fn sync_popup_window_size(window: &mut Window, item_count: usize) {
 mod win_window {
     use std::ffi::c_void;
     use std::mem::size_of;
+    use std::sync::atomic::{AtomicIsize, Ordering};
 
     use gpui::Window;
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -887,11 +888,14 @@ mod win_window {
     };
     use windows::Win32::UI::Controls::MARGINS;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GWL_STYLE, GetWindowLongPtrW, HWND_TOPMOST, SW_HIDE, SW_SHOW, SWP_FRAMECHANGED,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow,
-        SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_BORDER, WS_CAPTION, WS_DLGFRAME,
-        WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+        GWL_STYLE, GetForegroundWindow, GetWindowLongPtrW, HWND_TOPMOST, IsWindow,
+        IsWindowVisible, SW_HIDE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+        ShowWindow, WS_BORDER, WS_CAPTION, WS_DLGFRAME, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
+        WS_SYSMENU, WS_THICKFRAME,
     };
+
+    static PREV_FOREGROUND: AtomicIsize = AtomicIsize::new(0);
 
     fn hwnd_from_window(window: &Window) -> Option<HWND> {
         let handle = HasWindowHandle::window_handle(window).ok()?;
@@ -969,7 +973,14 @@ mod win_window {
             return;
         };
         // SAFETY: hwnd is a valid live Win32 window handle owned by this process.
+        // Note: we deliberately avoid GPUI's `window.activate_window()` on Windows because
+        // GPUI injects a synthetic `SendInput(VK_MENU)` (Alt press/release) which conflicts
+        // with physical Alt+M and stalls Explorer Win+<num> shortcuts.
         unsafe {
+            let prev = GetForegroundWindow();
+            if !prev.0.is_null() && prev != hwnd {
+                PREV_FOREGROUND.store(prev.0 as isize, Ordering::Release);
+            }
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetWindowPos(
                 hwnd,
@@ -990,6 +1001,13 @@ mod win_window {
         };
         // SAFETY: hwnd is a valid live Win32 window handle owned by this process.
         unsafe {
+            let prev = PREV_FOREGROUND.swap(0, Ordering::AcqRel);
+            if prev != 0 && GetForegroundWindow() == hwnd {
+                let prev_hwnd = HWND(prev as *mut c_void);
+                if IsWindow(Some(prev_hwnd)).as_bool() && IsWindowVisible(prev_hwnd).as_bool() {
+                    let _ = SetForegroundWindow(prev_hwnd);
+                }
+            }
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
     }
@@ -1062,8 +1080,11 @@ fn open_popup_window(cx: &mut App) {
                     win_window::configure_borderless_popup(window);
                     win_window::show_and_focus_popup(window);
                 }
-                cx.activate(true);
-                window.activate_window();
+                #[cfg(not(windows))]
+                {
+                    cx.activate(true);
+                    window.activate_window();
+                }
                 window.focus(&view.focus_handle);
                 cx.notify();
             })
@@ -1097,8 +1118,13 @@ fn open_popup_window(cx: &mut App) {
             let _ = handle.update(cx, |view, window, cx| {
                 #[cfg(windows)]
                 win_window::show_and_focus_popup(window);
-                cx.activate(true);
-                window.activate_window();
+                #[cfg(not(windows))]
+                {
+                    cx.activate(true);
+                    window.activate_window();
+                }
+                #[cfg(windows)]
+                let _ = cx;
                 window.focus(&view.focus_handle);
             });
             spawn_live_progress_ticker(cx);

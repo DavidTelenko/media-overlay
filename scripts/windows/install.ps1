@@ -9,8 +9,6 @@ $RepoDir = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $InstallDir = Join-Path $env:LOCALAPPDATA "Programs\media-ctl"
 $TargetExe = Join-Path $RepoDir "target\release\media-ctl.exe"
 $DestExe = Join-Path $InstallDir "media-ctl.exe"
-$RunKeyPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
-$RunValueName = "media-ctl"
 
 # Locate fxc.exe for gpui's release HLSL shader precompilation, or fall back to runtime shader compilation.
 $FxcPath = $null
@@ -66,16 +64,11 @@ if ($PathEntries -notcontains $InstallDir) {
     Write-Host "==> Added $InstallDir to user PATH (open a new shell to pick it up)"
 }
 
-if (-not $NoDaemon) {
-    # Register interactive user logon startup (GUI/SMTC sessions cannot run in Session 0 services).
-    New-Item -Path $RunKeyPath -Force | Out-Null
-    Set-ItemProperty -Path $RunKeyPath -Name $RunValueName -Value "`"$DestExe`" daemon"
-    Write-Host "==> Registered user logon startup at $RunKeyPath\$RunValueName"
-
-    Write-Host "==> Starting media-ctl daemon..."
-    Start-Process -FilePath $DestExe -ArgumentList "daemon" -WindowStyle Hidden
+if ($NoDaemon) {
+    & $DestExe setup --no-daemon
 } else {
-    Write-Host "==> Skipping logon daemon registration (-NoDaemon specified)."
+    & $DestExe setup
 }
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "==> media-ctl installation complete."

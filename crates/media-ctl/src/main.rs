@@ -6,6 +6,8 @@ mod cli;
 mod ipc;
 #[cfg(all(target_os = "linux", feature = "overlay"))]
 mod lifecycle;
+#[cfg(all(windows, feature = "overlay"))]
+mod lifecycle_win;
 #[cfg(all(target_os = "linux", feature = "overlay"))]
 mod shortcuts;
 #[cfg(all(windows, feature = "overlay"))]
@@ -89,8 +91,12 @@ fn main() -> Result<()> {
         }
         #[cfg(all(target_os = "linux", feature = "overlay"))]
         Command::Setup { no_daemon } => lifecycle::run_setup(no_daemon),
+        #[cfg(all(windows, feature = "overlay"))]
+        Command::Setup { no_daemon } => lifecycle_win::run_setup(no_daemon),
         #[cfg(all(target_os = "linux", feature = "overlay"))]
         Command::Uninstall => lifecycle::run_uninstall(),
+        #[cfg(all(windows, feature = "overlay"))]
+        Command::Uninstall => lifecycle_win::run_uninstall(),
         #[cfg(target_os = "linux")]
         Command::Bench { iterations } => {
             bench::run_benchmarks(iterations);

@@ -148,15 +148,15 @@ pub enum Command {
         id: String,
     },
 
-    /// Install systemd user daemon, autoload, and desktop integration
-    #[cfg(all(target_os = "linux", feature = "overlay"))]
+    /// Install daemon, logon startup, and desktop integration
+    #[cfg(all(any(target_os = "linux", windows), feature = "overlay"))]
     Setup {
-        /// Skip systemd user daemon enable/start (install binary/assets/DE config only)
+        /// Skip daemon registration/start (install config/assets only)
         #[arg(long)]
         no_daemon: bool,
     },
-    /// Completely remove daemon, shortcuts, desktop rules, and binary
-    #[cfg(all(target_os = "linux", feature = "overlay"))]
+    /// Remove daemon, logon startup, and desktop integration
+    #[cfg(all(any(target_os = "linux", windows), feature = "overlay"))]
     Uninstall,
     /// Run latency benchmarks
     #[cfg(target_os = "linux")]
@@ -320,5 +320,26 @@ mod tests {
             assert!(res_sub.is_err());
             assert!(res_flag.is_err());
         }
+    }
+
+    #[cfg(all(any(target_os = "linux", windows), feature = "overlay"))]
+    #[test]
+    fn parses_setup_and_uninstall_commands() {
+        assert_eq!(
+            Cli::try_parse_from(["media-ctl", "setup"]).unwrap().command,
+            Some(Command::Setup { no_daemon: false })
+        );
+        assert_eq!(
+            Cli::try_parse_from(["media-ctl", "setup", "--no-daemon"])
+                .unwrap()
+                .command,
+            Some(Command::Setup { no_daemon: true })
+        );
+        assert_eq!(
+            Cli::try_parse_from(["media-ctl", "uninstall"])
+                .unwrap()
+                .command,
+            Some(Command::Uninstall)
+        );
     }
 }
